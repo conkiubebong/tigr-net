@@ -1,11 +1,17 @@
 {
   "name": "tigr-net",
   "description": "Portable IP, CIDR and socket address types, TCP and UDP sockets, Conn and Listener, and a poll based readiness loop for Windows and Linux.",
-  "latest": "v0.1.0",
+  "latest": "v0.1.1",
   "versions": {
     "v0.1.0": {
       "url": "https://github.com/conkiubebong/tigr-net/releases/download/v0.1.0/tigr-net-v0.1.0.zip",
       "sha256": "781b0fc65f97556bbc7881fcf9fd34b54751df725d14d223e2d064325841d426",
+      "date": "2026-12-12",
+      "dependencies": {}
+    },
+    "v0.1.1": {
+      "url": "https://github.com/conkiubebong/tigr-net/releases/download/v0.1.1/tigr-net-v0.1.1.zip",
+      "sha256": "f2ee0ed6a12e9175b3190cdb511604398f0228496ab4efec29176d04ac9f86eb",
       "date": "2026-12-12",
       "dependencies": {}
     }
