@@ -1,4 +1,4 @@
-﻿# tigr-net
+# tigr-net
 
 Portable IP, CIDR and socket address types, TCP and UDP sockets, `Conn` and `Listener`, and a
 poll based readiness loop for Windows x64 and Linux x64. Every network module of the Tigr
@@ -120,6 +120,11 @@ and not a base class: the Linux back end of DaoMai 0.2.4 rejects virtual method 
   floats, no `bytearray(n)`/`resize` (they are rejected there), and libc blocks come from
   `calloc` because `mem.alloc` crashes on Linux in DaoMai 0.2.4.
 
+## Defects found in DaoMai 0.2.4 (worked around here)
+
+* No way to choose code by target (no sys.platform, no conditional import), hence `tigr_net_sys.tg`.
+* Linux back end: `mem.alloc` followed by `mem.write_u8` crashes (SIGSEGV); virtual method calls, `global` writes, `bytearray(n)`, `resize` are rejected; a `list[u8]` argument of a libc `@extern` crashes at the call (int addresses work).
+
 ## Limits
 
 * IPv4 and IPv6 TCP and UDP only; no raw sockets, no multicast membership, no Unix sockets.
@@ -148,6 +153,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File tests\run_tests.ps1 -Daomai 
 * `tests/test_golden.tg`: 7,897 checks of address parsing, text, classification, prefixes,
   contains/overlaps, compare, `ip:port`, host/port split against `tests/vectors/golden.tsv`
   produced by running Go `net/netip` and `net` (`tests/golden/gen.go`, Go 1.27.4).
+* Second oracle: Rust `std::net` (`IpAddr`/`SocketAddr` parse, rustc 1.100.1, `tests/golden/rust_check.rs`) agrees with Go on all 413 non-zone ip and ip:port rows of the corpus (parse success and canonical text); the only differences are the 8 inputs with an IPv6 zone, which Rust's std does not accept and Go and tigr_net do.
 * `tests/test_sockets.tg`: 83 checks on real loopback sockets (ports from the system only):
   accept/dial, echo, read and write timeouts, partial writes, shutdown, refused connect, UDP,
   IPv6, wildcard listener, a 1 MiB transfer through a `Poller`. Run natively on Windows and
