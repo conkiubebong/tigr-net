@@ -286,6 +286,12 @@ def sys_now_ms() -> int:
     _l_clock_gettime(i32(1), s + _O_TS)
     return mem.read_i64(s + _O_TS) * 1000 + mem.read_i64(s + _O_TS + 8) // 1000000
 
+def sys_now_us() -> int:
+    """Monotonic microseconds (CLOCK_MONOTONIC)."""
+    s: int = _s()
+    _l_clock_gettime(i32(1), s + _O_TS)
+    return mem.read_i64(s + _O_TS) * 1000000 + mem.read_i64(s + _O_TS + 8) // 1000
+
 def sys_socket_proto(fam: int, kind: int, proto: int) -> int:
     """A new non-blocking close-on-exec socket: fd >= 0 or -code. fam 4, 6 or 1 (Unix domain);
     kind SYS_STREAM, SYS_DGRAM or SYS_RAW; proto is the IP protocol number (0: the default)."""

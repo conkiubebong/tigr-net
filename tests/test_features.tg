@@ -3,7 +3,7 @@
 # Needs no privilege. The privileged parts (raw sockets, SO_BINDTODEVICE, multicast between
 # namespaces) are in tests/test_privileged.tg. Native build only, see tests/run_tests.ps1.
 from testkit import check, check_eq, check_str, finish
-from tigr_net import Conn, Listener, PacketConn, Poller, SockAddr, SockOpts, Iface, Resolved, ResolveJob, IpAddr, listen, dial, listen_packet, dial_udp, resolve, now_ms, err_name, platform, parse_ip, parse_prefix
+from tigr_net import Conn, Listener, PacketConn, Poller, SockAddr, SockOpts, Iface, Resolved, ResolveJob, IpAddr, listen, dial, listen_packet, dial_udp, resolve, now_ms, err_name, platform, now_us, sleep_ms, parse_ip, parse_prefix
 from tigr_net import NET_E_BADADDR, NET_E_ACCESS, NET_E_TIMEOUT, NET_E_WOULDBLOCK, NET_E_REFUSED, NET_E_NOENT, NET_E_ADDRINUSE, NET_E_UNSUPPORTED, NET_E_INVAL, READABLE, WRITABLE, EV_READ, EV_WRITE
 from tigr_net import OPT_KEEPALIVE, OPT_NODELAY, OPT_RCVBUF, OPT_SNDBUF, OPT_TTL, OPT_TOS, OPT_KEEPIDLE, OPT_KEEPCNT, OPT_REUSEPORT, OPT_V6ONLY
 from tigr_net import dial_begin, dial_ips, dial_opts, listen_opts, listen_packet_opts, dial_unix, listen_unix, listen_unixgram, listen_ip, listen_icmp_dgram, ip_protocol, dial_unixgram, unix_pair, interfaces, interface_by_name, interface_by_index, interface_addrs, hosts_set, hosts_get, resolve_start, set_option, get_option, bind_to_device, IFACE_UP, IFACE_LOOPBACK
@@ -19,6 +19,13 @@ def text_of(buf: list[u8], n: int) -> str:
         i += 1
     out.append(u8(0))
     return out.decode_utf8()
+
+# ------------------------------------------------------ clocks and sleep ---
+u0: int = now_us()
+sleep_ms(30)
+u1: int = now_us()
+check(u1 - u0 >= 25000 and u1 - u0 < 500000, "sleep_ms(30) took " + str(u1 - u0) + " us on the now_us clock")
+check(now_us() >= u1, "now_us does not go back")
 
 # ---------------------------------------------------------------- options ---
 ln: Listener = listen("127.0.0.1:0", 8)

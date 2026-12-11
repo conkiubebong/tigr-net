@@ -283,6 +283,10 @@ def sys_sleep(ms: int) -> None:
     """Sleep without holding a socket."""
     _w_Sleep(u32(ms))
 
+def sys_now_us() -> int:
+    """Monotonic microseconds."""
+    return int(time.monotonic() * 1000000.0)
+
 def sys_socket_proto(fam: int, kind: int, proto: int) -> int:
     """A new non-blocking socket: handle >= 0 or -code. fam 4, 6 or 1 (Unix domain, stream
     only); kind SYS_STREAM, SYS_DGRAM or SYS_RAW; proto the IP protocol number (0: default).

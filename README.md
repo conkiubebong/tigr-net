@@ -97,6 +97,7 @@ New in 0.2 (everything above is unchanged):
 | `listen_unix(path, backlog)`, `dial_unix(path, ms)`, `listen_unixgram(path)`, `dial_unixgram(path, local)`, `unix_pair()` | Unix domain sockets. `"@name"` is a Linux abstract name; a path is removed by `close()` (Go semantics). `Conn.local_path()/remote_path()`, `Listener.addr_path()`, `PacketConn.from_path`, `send_to_path`. Windows: stream sockets with paths only |
 | `interfaces()`, `interface_by_name`, `interface_by_index`, `interface_addrs()` | `Iface`: `index`, `name`, `mtu`, `flags` (`IFACE_*`, `flags_text()` is Go's `Flags.String()`), `hw` / `hw_text()`, `addrs` (prefixes with host bits kept, as `net.Interface.Addrs`). Output identical to Go `net.Interfaces()` (tested) |
 | `dial_begin(SockAddr, SockOpts)` and `Conn.finish_connect()` | non-blocking connect for event loops: register `conn.fd` for `WRITABLE`, call `finish_connect()` until it returns `0` (or `-code`) |
+| `now_us()`, `sleep_ms(ms)` | monotonic microseconds (round trip times) and a sleep that holds no socket (0.2.1) |
 | `dial_ips(ips, port, ms, opts)` | connect to the first of already resolved addresses that accepts; the entry for a resolver that is not the system's |
 | `hosts_set(name, ips)`, `hosts_get` | names the program resolved itself (tigr-dns, DoH ...): `resolve()` and `dial("name:port")` answer from here before the system resolver |
 | `resolve_start(name)` -> `ResolveJob` | a lookup that does not block: `poll()` (0 running, 1 done), `wait(ms)`, `result()`, `cancel()`. Linux: the system resolver on a glibc helper thread (`getaddrinfo_a`), so `/etc/hosts` and nsswitch keep working. Windows: completes inside the call (`poll()` is 1 at once) |
@@ -180,7 +181,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File tests\run_tests.ps1 -Daomai 
   accept/dial, echo, read and write timeouts, partial writes, shutdown, refused connect, UDP,
   IPv6, wildcard listener, a 1 MiB transfer through a `Poller`. Run natively on Windows and
   as a Linux build in WSL Debian.
-* `tests/test_features.tg` (685 checks on Windows, 702 on Linux): options and read-back, `SockOpts`
+* `tests/test_features.tg` (687 checks on Windows, 710 on Linux): options and read-back, `SockOpts`
   (SO_REUSEPORT really shares a port), Unix stream sockets (paths, abstract names, datagrams
   with sender names, autobind, socketpair), interface listing, a `Poller` over 600 sockets,
   non-blocking connect (also the refused case), `hosts_set`, `dial_ips`, `resolve_start`.
