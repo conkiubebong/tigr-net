@@ -29,7 +29,8 @@
     }
   },
   "imports": [
-    "tigr_net"
+    "tigr_net",
+    "tigr_net_sys"
   ],
   "verified_targets": [
     "windows-x64",
