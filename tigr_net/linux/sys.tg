@@ -11,17 +11,20 @@
 # float, no bytearray(n).
 
 import mem
-from tigr_net.errors import NET_E_WOULDBLOCK, NET_E_TIMEOUT, NET_E_REFUSED, NET_E_RESET, NET_E_ABORTED, NET_E_ADDRINUSE, NET_E_ADDRNOTAVAIL, NET_E_NETUNREACH, NET_E_HOSTUNREACH, NET_E_NOTCONN, NET_E_PIPE, NET_E_INVAL, NET_E_ACCESS, NET_E_MFILE, NET_E_NOBUFS, NET_E_MSGSIZE, NET_E_NOHOST, NET_E_UNSUPPORTED, NET_E_INTR, NET_E_AGAIN, NET_E_OTHER
+from tigr_net.errors import NET_E_WOULDBLOCK, NET_E_TIMEOUT, NET_E_REFUSED, NET_E_RESET, NET_E_ABORTED, NET_E_ADDRINUSE, NET_E_ADDRNOTAVAIL, NET_E_NETUNREACH, NET_E_HOSTUNREACH, NET_E_NOTCONN, NET_E_PIPE, NET_E_INVAL, NET_E_ACCESS, NET_E_MFILE, NET_E_NOBUFS, NET_E_MSGSIZE, NET_E_NOHOST, NET_E_UNSUPPORTED, NET_E_INTR, NET_E_AGAIN, NET_E_NOENT, NET_E_NODEV, NET_E_OTHER
 
 SYS_NAME: str = "linux"
 SYS_AF_INET: int = 2
 SYS_AF_INET6: int = 10
+SYS_AF_UNIX: int = 1
 SYS_SA_V4: int = 16
 SYS_SA_V6: int = 28
-SYS_SA_MAX: int = 28
+SYS_SA_UN: int = 110            # sizeof(sockaddr_un)
+SYS_SA_MAX: int = 110           # largest sockaddr this layer returns
 
 SYS_STREAM: int = 1
 SYS_DGRAM: int = 2
+SYS_RAW: int = 3
 
 SYS_EV_READ: int = 1
 SYS_EV_WRITE: int = 2
@@ -35,6 +38,21 @@ SYS_OPT_BROADCAST: int = 4
 SYS_OPT_V6ONLY: int = 5
 SYS_OPT_RCVBUF: int = 6
 SYS_OPT_SNDBUF: int = 7
+SYS_OPT_TTL: int = 8            # IPv4 unicast TTL
+SYS_OPT_HOPS6: int = 9          # IPv6 unicast hop limit
+SYS_OPT_MCAST_TTL: int = 10
+SYS_OPT_MCAST_LOOP: int = 11
+SYS_OPT_MARK: int = 12          # SO_MARK (Linux only)
+SYS_OPT_TOS: int = 13
+SYS_OPT_REUSEPORT: int = 14     # SO_REUSEPORT (Linux only)
+SYS_OPT_MCAST_HOPS6: int = 15
+SYS_OPT_MCAST_LOOP6: int = 16
+SYS_OPT_KEEPIDLE: int = 17      # seconds idle before the first keepalive probe
+SYS_OPT_KEEPINTVL: int = 18
+SYS_OPT_KEEPCNT: int = 19
+SYS_OPT_HDRINCL: int = 20       # IP_HDRINCL on a raw IPv4 socket
+SYS_OPT_TCLASS6: int = 21
+SYS_OPT_RECVERR: int = 22       # IP_RECVERR (Linux only)
 
 SYS_SHUT_RD: int = 0
 SYS_SHUT_WR: int = 1
@@ -42,22 +60,31 @@ SYS_SHUT_BOTH: int = 2
 
 SYS_CHUNK: int = 65536          # largest single send / recv
 
+# interface flag bits as returned by sys_ifaces (portable, see tigr_net.sock IFACE_*)
+SYS_IF_UP: int = 1
+SYS_IF_BROADCAST: int = 2
+SYS_IF_LOOPBACK: int = 4
+SYS_IF_POINTTOPOINT: int = 8
+SYS_IF_MULTICAST: int = 16
+SYS_IF_RUNNING: int = 32
+
 # scratch block layout (offsets)
-_O_SA1: int = 0                 # 64: sockaddr in
-_O_SA2: int = 64                # 64: sockaddr out
-_O_LEN: int = 128               # 16: socklen_t cells and small ints
-_O_TS: int = 144                # 16: timespec
-_O_HINT: int = 160              # 48: addrinfo hints
-_O_RES: int = 208               # 8: addrinfo* result
-_O_STR: int = 256               # 256: host name as C string
-_O_AI: int = 512                # 64: one addrinfo copy
-_O_POLL: int = 1024             # 8 * 256: pollfd array
+_O_SA1: int = 0                 # 128: sockaddr in
+_O_SA2: int = 128               # 128: sockaddr out
+_O_LEN: int = 256               # 64: socklen_t cells and small ints (0: length, 4: value)
+_O_TS: int = 320                # 16: timespec
+_O_HINT: int = 336              # 48: addrinfo hints
+_O_RES: int = 384               # 8: addrinfo* result
+_O_STR: int = 512               # 256: host name / path / device as C string
+_O_MISC: int = 1024             # 512: ifreq, mreq, option values
+_O_POLL1: int = 1536            # 8: one pollfd
 _O_DATA: int = 4096             # SYS_CHUNK bytes of payload
 _SCRATCH: int = 4096 + 65536
 
-# _ST[0] initialised, [1] scratch block address, [2] last OS error
-_ST: list[int] = [0, 0, 0]
-
+# _ST[0] initialised, [1] scratch block address, [2] last OS error, [3] length of the last
+# returned sockaddr, [4] pollfd capacity, [5] pollfd array address, [6]/[7] level/name of the
+# last mapped option
+_ST: list[int] = [0, 0, 0, 0, 0, 0, 0, 0]
 @extern("C", dll="libc.so.6", name="socket")
 def _l_socket(af: i32, kind: i32, proto: i32) -> i32:
     pass
@@ -134,6 +161,42 @@ def _l_errno_location() -> int:
 def _l_calloc(n: int, size: int) -> int:
     pass
 
+@extern("C", dll="libc.so.6", name="socketpair")
+def _l_socketpair(af: i32, kind: i32, proto: i32, sv: int) -> i32:
+    pass
+
+@extern("C", dll="libc.so.6", name="unlink")
+def _l_unlink(path: int) -> i32:
+    pass
+
+@extern("C", dll="libc.so.6", name="free")
+def _l_free(p: int) -> None:
+    pass
+
+@extern("C", dll="libc.so.6", name="ioctl")
+def _l_ioctl(fd: i32, req: int, arg: int) -> i32:
+    pass
+
+@extern("C", dll="libc.so.6", name="getifaddrs")
+def _l_getifaddrs(res: int) -> i32:
+    pass
+
+@extern("C", dll="libc.so.6", name="freeifaddrs")
+def _l_freeifaddrs(p: int) -> None:
+    pass
+
+@extern("C", dll="libc.so.6", name="getaddrinfo_a")
+def _l_getaddrinfo_a(mode: i32, lst: int, ng: i32, sig: int) -> i32:
+    pass
+
+@extern("C", dll="libc.so.6", name="gai_error")
+def _l_gai_error(req: int) -> i32:
+    pass
+
+@extern("C", dll="libc.so.6", name="gai_cancel")
+def _l_gai_cancel(req: int) -> i32:
+    pass
+
 @extern("C", dll="libc.so.6", name="getaddrinfo")
 def _l_getaddrinfo(node: int, service: int, hints: int, res: int) -> i32:
     pass
@@ -190,8 +253,14 @@ def _map_errno(e: int) -> int:
         return NET_E_NOBUFS
     if e == 90:
         return NET_E_MSGSIZE
-    if e == 97 or e == 93 or e == 94 or e == 95:
+    if e == 97 or e == 93 or e == 94 or e == 95 or e == 92:
         return NET_E_UNSUPPORTED
+    if e == 2 or e == 20:
+        return NET_E_NOENT
+    if e == 19 or e == 6:
+        return NET_E_NODEV
+    if e == 36:
+        return NET_E_INVAL
     return NET_E_OTHER
 
 def _fail() -> int:
@@ -207,21 +276,55 @@ def sys_init() -> int:
     _ST[0] = 1
     return 0
 
+def sys_sleep(ms: int) -> None:
+    """Sleep without holding a socket (poll with no descriptors)."""
+    _l_poll(0, 0, i32(ms))
+
 def sys_now_ms() -> int:
     """Monotonic milliseconds (CLOCK_MONOTONIC)."""
     s: int = _s()
     _l_clock_gettime(i32(1), s + _O_TS)
     return mem.read_i64(s + _O_TS) * 1000 + mem.read_i64(s + _O_TS + 8) // 1000000
 
-def sys_socket(fam: int, kind: int) -> int:
-    """A new non-blocking close-on-exec socket: fd >= 0 or -code. fam 4 or 6."""
+def sys_socket_proto(fam: int, kind: int, proto: int) -> int:
+    """A new non-blocking close-on-exec socket: fd >= 0 or -code. fam 4, 6 or 1 (Unix domain);
+    kind SYS_STREAM, SYS_DGRAM or SYS_RAW; proto is the IP protocol number (0: the default)."""
     af: int = SYS_AF_INET
     if fam == 6:
         af = SYS_AF_INET6
-    fd: int = int(_l_socket(i32(af), i32(kind | 2048 | 524288), i32(0)))
+    elif fam == 1:
+        af = SYS_AF_UNIX
+    fd: int = int(_l_socket(i32(af), i32(kind | 2048 | 524288), i32(proto)))
     if fd < 0:
         return _fail()
     return fd
+
+def sys_socket(fam: int, kind: int) -> int:
+    """sys_socket_proto with the default protocol."""
+    return sys_socket_proto(fam, kind, 0)
+
+def sys_socketpair(kind: int, out: list[int]) -> int:
+    """A connected pair of Unix domain sockets (non-blocking): 0 and out[0], out[1] set."""
+    s: int = _s()
+    if int(_l_socketpair(i32(1), i32(kind | 2048 | 524288), i32(0), s + _O_MISC)) != 0:
+        return _fail()
+    out[0] = mem.read_i32(s + _O_MISC)
+    out[1] = mem.read_i32(s + _O_MISC + 4)
+    return 0
+
+def sys_unlink(path: str) -> int:
+    """Remove a file (a Unix socket path)."""
+    s: int = _s()
+    raw: list[u8] = path.encode_utf8z()
+    if len(raw) > 255:
+        return -NET_E_INVAL
+    i: int = 0
+    while i < len(raw):
+        mem.write_u8(s + _O_STR + i, int(raw[i]))
+        i += 1
+    if int(_l_unlink(s + _O_STR)) != 0:
+        return _fail()
+    return 0
 
 def sys_close(fd: int) -> int:
     if int(_l_close(i32(fd))) != 0:
@@ -238,11 +341,20 @@ def _put_sa(sa: list[u8], at: int) -> None:
         i += 1
 
 def _get_sa(sa: list[u8], at: int, n: int) -> None:
+    """Copy the sockaddr the last call stored at `at` (its length is in the length cell)."""
     s: int = _s()
+    ln: int = mem.read_u32(s + _O_LEN)
+    if ln > n:
+        ln = n
+    _ST[3] = ln
     i: int = 0
-    while i < n and i < len(sa):
+    while i < ln and i < len(sa):
         sa[i] = u8(mem.read_u8(s + at + i))
         i += 1
+
+def sys_last_salen() -> int:
+    """Length in bytes of the sockaddr the last accept / recvfrom / local / peer returned."""
+    return _ST[3]
 
 def sys_connect(fd: int, sa: list[u8]) -> int:
     """0 connected, 1 in progress (wait with sys_connect_wait), or -code."""
@@ -288,11 +400,11 @@ def sys_listen(fd: int, backlog: int) -> int:
 def sys_accept(fd: int, sa_out: list[u8]) -> int:
     """A new non-blocking descriptor with the peer address in sa_out, -NET_E_WOULDBLOCK, or -code."""
     s: int = _s()
-    mem.write_u32(s + _O_LEN, 64)
+    mem.write_u32(s + _O_LEN, 128)
     r: int = int(_l_accept4(i32(fd), s + _O_SA2, s + _O_LEN, i32(2048 | 524288)))
     if r < 0:
         return _fail()
-    _get_sa(sa_out, _O_SA2, SYS_SA_MAX)
+    _get_sa(sa_out, _O_SA2, 128)
     return r
 
 def _in_copy(buf: list[u8], off: int, n: int) -> None:
@@ -344,33 +456,34 @@ def sys_recvfrom(fd: int, buf: list[u8], off: int, n: int, sa_out: list[u8]) -> 
     if n > SYS_CHUNK:
         n = SYS_CHUNK
     s: int = _s()
-    mem.write_u32(s + _O_LEN, 64)
+    mem.write_u32(s + _O_LEN, 128)
     r: int = _l_recvfrom(i32(fd), s + _O_DATA, n, i32(0), s + _O_SA2, s + _O_LEN)
     if r < 0:
         return _fail()
-    _get_sa(sa_out, _O_SA2, SYS_SA_MAX)
+    _get_sa(sa_out, _O_SA2, 128)
     _out_copy(buf, off, r)
     return r
 
 def sys_local(fd: int, sa_out: list[u8]) -> int:
     s: int = _s()
-    mem.write_u32(s + _O_LEN, 64)
+    mem.write_u32(s + _O_LEN, 128)
     if int(_l_getsockname(i32(fd), s + _O_SA2, s + _O_LEN)) != 0:
         return _fail()
-    _get_sa(sa_out, _O_SA2, SYS_SA_MAX)
+    _get_sa(sa_out, _O_SA2, 128)
     return 0
 
 def sys_peer(fd: int, sa_out: list[u8]) -> int:
     s: int = _s()
-    mem.write_u32(s + _O_LEN, 64)
+    mem.write_u32(s + _O_LEN, 128)
     if int(_l_getpeername(i32(fd), s + _O_SA2, s + _O_LEN)) != 0:
         return _fail()
-    _get_sa(sa_out, _O_SA2, SYS_SA_MAX)
+    _get_sa(sa_out, _O_SA2, 128)
     return 0
 
 # ----------------------------------------------------------------- options ---
 
-def sys_set_opt(fd: int, opt: int, value: int) -> int:
+def _opt_map(opt: int) -> int:
+    """Linux (level, name) of a portable option, left in _ST[6] and _ST[7]; 0 or -code."""
     level: int = 1
     name: int = 0
     if opt == SYS_OPT_NODELAY:
@@ -389,42 +502,140 @@ def sys_set_opt(fd: int, opt: int, value: int) -> int:
         name = 8
     elif opt == SYS_OPT_SNDBUF:
         name = 7
+    elif opt == SYS_OPT_TTL:
+        level = 0
+        name = 2
+    elif opt == SYS_OPT_HOPS6:
+        level = 41
+        name = 16
+    elif opt == SYS_OPT_MCAST_TTL:
+        level = 0
+        name = 33
+    elif opt == SYS_OPT_MCAST_LOOP:
+        level = 0
+        name = 34
+    elif opt == SYS_OPT_MARK:
+        name = 36
+    elif opt == SYS_OPT_TOS:
+        level = 0
+        name = 1
+    elif opt == SYS_OPT_REUSEPORT:
+        name = 15
+    elif opt == SYS_OPT_MCAST_HOPS6:
+        level = 41
+        name = 18
+    elif opt == SYS_OPT_MCAST_LOOP6:
+        level = 41
+        name = 19
+    elif opt == SYS_OPT_KEEPIDLE:
+        level = 6
+        name = 4
+    elif opt == SYS_OPT_KEEPINTVL:
+        level = 6
+        name = 5
+    elif opt == SYS_OPT_KEEPCNT:
+        level = 6
+        name = 6
+    elif opt == SYS_OPT_HDRINCL:
+        level = 0
+        name = 3
+    elif opt == SYS_OPT_TCLASS6:
+        level = 41
+        name = 67
+    elif opt == SYS_OPT_RECVERR:
+        level = 0
+        name = 11
     else:
         return -NET_E_INVAL
+    _ST[6] = level
+    _ST[7] = name
+    return 0
+
+def sys_set_opt(fd: int, opt: int, value: int) -> int:
+    """Set an integer socket option (SYS_OPT_*): 0 or -code."""
+    m: int = _opt_map(opt)
+    if m < 0:
+        return m
     s: int = _s()
     mem.write_i32(s + _O_LEN + 8, value)
-    if int(_l_setsockopt(i32(fd), i32(level), i32(name), s + _O_LEN + 8, u32(4))) != 0:
+    if int(_l_setsockopt(i32(fd), i32(_ST[6]), i32(_ST[7]), s + _O_LEN + 8, u32(4))) != 0:
         return _fail()
     return 0
 
 def sys_get_opt(fd: int, opt: int) -> int:
-    level: int = 1
-    name: int = 0
-    if opt == SYS_OPT_NODELAY:
-        level = 6
-        name = 1
-    elif opt == SYS_OPT_REUSEADDR:
-        name = 2
-    elif opt == SYS_OPT_KEEPALIVE:
-        name = 9
-    elif opt == SYS_OPT_BROADCAST:
-        name = 6
-    elif opt == SYS_OPT_V6ONLY:
-        level = 41
-        name = 26
-    elif opt == SYS_OPT_RCVBUF:
-        name = 8
-    elif opt == SYS_OPT_SNDBUF:
-        name = 7
-    else:
-        return -NET_E_INVAL
+    """Read an integer socket option: its value (>= 0 for every option here) or -code."""
+    m: int = _opt_map(opt)
+    if m < 0:
+        return m
     s: int = _s()
     mem.write_u32(s + _O_LEN, 4)
     mem.write_i32(s + _O_LEN + 8, 0)
-    if int(_l_getsockopt(i32(fd), i32(level), i32(name), s + _O_LEN + 8, s + _O_LEN)) != 0:
+    if int(_l_getsockopt(i32(fd), i32(_ST[6]), i32(_ST[7]), s + _O_LEN + 8, s + _O_LEN)) != 0:
         return _fail()
     return mem.read_i32(s + _O_LEN + 8)
 
+def sys_bind_device(fd: int, name: str) -> int:
+    """SO_BINDTODEVICE: restrict the socket to one network interface ("" removes the
+    restriction). Needs CAP_NET_RAW (root) on older kernels."""
+    s: int = _s()
+    raw: list[u8] = name.encode_utf8z()
+    if len(raw) > 16:
+        return -NET_E_INVAL
+    i: int = 0
+    while i < len(raw):
+        mem.write_u8(s + _O_STR + i, int(raw[i]))
+        i += 1
+    n: int = len(raw) - 1
+    if n > 0:
+        n = len(raw)
+    if int(_l_setsockopt(i32(fd), i32(1), i32(25), s + _O_STR, u32(n))) != 0:
+        return _fail()
+    return 0
+
+def sys_set_mcast_if(fd: int, fam: int, ifindex: int) -> int:
+    """Outgoing interface of multicast datagrams (by index)."""
+    s: int = _s()
+    if fam == 6:
+        mem.write_i32(s + _O_LEN + 8, ifindex)
+        if int(_l_setsockopt(i32(fd), i32(41), i32(17), s + _O_LEN + 8, u32(4))) != 0:
+            return _fail()
+        return 0
+    mem.write_u32(s + _O_MISC, 0)
+    mem.write_u32(s + _O_MISC + 4, 0)
+    mem.write_i32(s + _O_MISC + 8, ifindex)
+    if int(_l_setsockopt(i32(fd), i32(0), i32(32), s + _O_MISC, u32(12))) != 0:
+        return _fail()
+    return 0
+
+def sys_mcast(fd: int, join: bool, group: list[int], ifindex: int) -> int:
+    """Join or leave a multicast group (4 or 16 address octets) on an interface (0: the
+    system chooses)."""
+    s: int = _s()
+    i: int = 0
+    if len(group) == 4:
+        while i < 4:
+            mem.write_u8(s + _O_MISC + i, group[i])
+            i += 1
+        mem.write_u32(s + _O_MISC + 4, 0)
+        mem.write_i32(s + _O_MISC + 8, ifindex)
+        name: int = 35
+        if not join:
+            name = 36
+        if int(_l_setsockopt(i32(fd), i32(0), i32(name), s + _O_MISC, u32(12))) != 0:
+            return _fail()
+        return 0
+    if len(group) == 16:
+        while i < 16:
+            mem.write_u8(s + _O_MISC + i, group[i])
+            i += 1
+        mem.write_u32(s + _O_MISC + 16, ifindex)
+        name6: int = 20
+        if not join:
+            name6 = 21
+        if int(_l_setsockopt(i32(fd), i32(41), i32(name6), s + _O_MISC, u32(20))) != 0:
+            return _fail()
+        return 0
+    return -NET_E_INVAL
 def sys_shutdown(fd: int, how: int) -> int:
     if int(_l_shutdown(i32(fd), i32(how))) != 0:
         return _fail()
@@ -432,14 +643,30 @@ def sys_shutdown(fd: int, how: int) -> int:
 
 # -------------------------------------------------------------------- poll ---
 
+def _poll_buf(n: int) -> int:
+    """The pollfd array, grown to hold n entries (8 bytes each); 0 when memory ran out."""
+    if n > _ST[4]:
+        cap: int = _ST[4] * 2
+        if cap < 256:
+            cap = 256
+        while cap < n:
+            cap = cap * 2
+        p: int = _l_calloc(cap, 8)
+        if p == 0:
+            return 0
+        if _ST[5] != 0:
+            _l_free(_ST[5])
+        _ST[5] = p
+        _ST[4] = cap
+    return _ST[5]
+
 def sys_poll(fds: list[int], ev: list[int], rev: list[int], n: int, timeout_ms: int) -> int:
-    """Wait for readiness of fds[0..n) (n <= 255). `ev` holds SYS_EV_READ / SYS_EV_WRITE
+    """Wait for readiness of fds[0..n) (any n). `ev` holds SYS_EV_READ / SYS_EV_WRITE
     interest bits, `rev` receives SYS_EV_* result bits. Returns the number of ready
     descriptors, 0 on timeout, or -code. timeout_ms < 0 waits forever."""
-    if n > 255:
-        return -NET_E_INVAL
-    s: int = _s()
-    b: int = s + _O_POLL
+    b: int = _poll_buf(n)
+    if b == 0:
+        return -NET_E_NOBUFS
     i: int = 0
     while i < n:
         mem.write_i32(b + 8 * i, fds[i])
@@ -472,7 +699,7 @@ def sys_poll(fds: list[int], ev: list[int], rev: list[int], n: int, timeout_ms: 
 
 def _poll_one(fd: int, events: int, timeout_ms: int) -> int:
     s: int = _s()
-    b: int = s + _O_POLL + 8 * 255
+    b: int = s + _O_POLL1
     mem.write_i32(b, fd)
     e: int = 0
     if (events & SYS_EV_READ) != 0:
@@ -491,7 +718,7 @@ def sys_wait(fd: int, events: int, timeout_ms: int) -> int:
     r: int = _poll_one(fd, events, timeout_ms)
     if r <= 0:
         return r
-    x: int = mem.read_u16(_s() + _O_POLL + 8 * 255 + 6)
+    x: int = mem.read_u16(_s() + _O_POLL1 + 6)
     o: int = 0
     if (x & 1) != 0:
         o = o | SYS_EV_READ
@@ -502,38 +729,10 @@ def sys_wait(fd: int, events: int, timeout_ms: int) -> int:
     if (x & 16) != 0:
         o = o | SYS_EV_HUP
     return o
-
 # ----------------------------------------------------------------- resolve ---
 
-def sys_resolve(host: str, fam: int) -> list[int]:
-    """getaddrinfo. Result: [count or -code, then count records of 18 ints:
-    family (4 or 6), 16 address octets (IPv4 in the first 4), scope id]. fam 0 asks for both."""
-    out: list[int] = []
-    s: int = _s()
-    raw: list[u8] = host.encode_utf8z()
-    if len(raw) > 255:
-        out.append(-NET_E_NOHOST)
-        return out
-    i: int = 0
-    while i < len(raw):
-        mem.write_u8(s + _O_STR + i, int(raw[i]))
-        i += 1
-    h: int = s + _O_HINT
-    mem.write_i32(h + 4, 0)
-    if fam == 4:
-        mem.write_i32(h + 4, 2)
-    elif fam == 6:
-        mem.write_i32(h + 4, 10)
-    mem.write_i32(h + 8, 1)                 # SOCK_STREAM: one record per address
-    mem.write_u64(s + _O_RES, 0)
-    rc: int = int(_l_getaddrinfo(s + _O_STR, 0, h, s + _O_RES))
-    if rc != 0:
-        if rc == -3:
-            out.append(-NET_E_AGAIN)
-        else:
-            out.append(-NET_E_NOHOST)
-        return out
-    head: int = mem.read_u64(s + _O_RES)
+def _decode_ai(head: int, out: list[int]) -> None:
+    """Append [count, records...] of an addrinfo chain (see sys_resolve) to out."""
     ai: int = head
     count: int = 0
     recs: list[int] = []
@@ -560,10 +759,265 @@ def sys_resolve(host: str, fam: int) -> list[int]:
             recs.append(mem.read_u32(sa + 24))
             count += 1
         ai = mem.read_u64(ai + 40)
-    _l_freeaddrinfo(head)
     out.append(count)
     k: int = 0
     while k < len(recs):
         out.append(recs[k])
         k += 1
+
+def _gai_code(rc: int) -> int:
+    if rc == -3:
+        return -NET_E_AGAIN
+    return -NET_E_NOHOST
+
+def sys_resolve(host: str, fam: int) -> list[int]:
+    """getaddrinfo. Result: [count or -code, then count records of 18 ints:
+    family (4 or 6), 16 address octets (IPv4 in the first 4), scope id]. fam 0 asks for both."""
+    out: list[int] = []
+    s: int = _s()
+    raw: list[u8] = host.encode_utf8z()
+    if len(raw) > 255:
+        out.append(-NET_E_NOHOST)
+        return out
+    i: int = 0
+    while i < len(raw):
+        mem.write_u8(s + _O_STR + i, int(raw[i]))
+        i += 1
+    h: int = s + _O_HINT
+    mem.write_i32(h + 4, 0)
+    if fam == 4:
+        mem.write_i32(h + 4, 2)
+    elif fam == 6:
+        mem.write_i32(h + 4, 10)
+    mem.write_i32(h + 8, 1)                 # SOCK_STREAM: one record per address
+    mem.write_u64(s + _O_RES, 0)
+    rc: int = int(_l_getaddrinfo(s + _O_STR, 0, h, s + _O_RES))
+    if rc != 0:
+        out.append(_gai_code(rc))
+        return out
+    head: int = mem.read_u64(s + _O_RES)
+    _decode_ai(head, out)
+    _l_freeaddrinfo(head)
+    return out
+
+# A background lookup is one calloc block, `_J_*` offsets, run by glibc's getaddrinfo_a.
+_J_REQ: int = 0                 # 64: struct gaicb
+_J_LIST: int = 64               # 8: the gaicb* array
+_J_HINT: int = 72               # 48: hints
+_J_NAME: int = 128              # 256: the name
+_J_SIZE: int = 400
+
+def sys_resolve_begin(host: str, fam: int) -> int:
+    """Start a lookup that does not block: a job handle (> 0) or -code. glibc runs it on a
+    helper thread; poll it with sys_resolve_poll."""
+    raw: list[u8] = host.encode_utf8z()
+    if len(raw) > 255:
+        return -NET_E_NOHOST
+    j: int = _l_calloc(1, _J_SIZE)
+    if j == 0:
+        return -NET_E_NOBUFS
+    i: int = 0
+    while i < len(raw):
+        mem.write_u8(j + _J_NAME + i, int(raw[i]))
+        i += 1
+    mem.write_u64(j + _J_REQ, j + _J_NAME)              # ar_name
+    mem.write_u64(j + _J_REQ + 16, j + _J_HINT)         # ar_request
+    mem.write_u64(j + _J_LIST, j + _J_REQ)
+    if fam == 4:
+        mem.write_i32(j + _J_HINT + 4, 2)
+    elif fam == 6:
+        mem.write_i32(j + _J_HINT + 4, 10)
+    mem.write_i32(j + _J_HINT + 8, 1)
+    rc: int = int(_l_getaddrinfo_a(i32(1), j + _J_LIST, i32(1), 0))
+    if rc != 0:
+        _l_free(j)
+        return -NET_E_AGAIN
+    return j
+
+def sys_resolve_poll(job: int) -> list[int]:
+    """[-NET_E_WOULDBLOCK] while the lookup runs, else the sys_resolve result."""
+    out: list[int] = []
+    e: int = int(_l_gai_error(job + _J_REQ))
+    if e == -100:
+        out.append(-NET_E_WOULDBLOCK)
+        return out
+    if e != 0:
+        out.append(_gai_code(e))
+        return out
+    head: int = mem.read_u64(job + _J_REQ + 24)
+    _decode_ai(head, out)
+    return out
+
+def sys_resolve_end(job: int) -> None:
+    """Release a lookup (cancelling it when it still runs; a lookup that cannot be cancelled
+    keeps its small block, which glibc may still write)."""
+    e: int = int(_l_gai_error(job + _J_REQ))
+    if e == -100:
+        c: int = int(_l_gai_cancel(job + _J_REQ))
+        if c != -101 and c != -103:
+            return
+        e = int(_l_gai_error(job + _J_REQ))
+        if e == -100:
+            return
+    head: int = mem.read_u64(job + _J_REQ + 24)
+    if e == 0 and head != 0:
+        _l_freeaddrinfo(head)
+    _l_free(job)
+
+# -------------------------------------------------------------- interfaces ---
+
+def _ifa_prefix(mask: int, fam: int) -> int:
+    """Prefix length of a netmask sockaddr."""
+    if mask == 0:
+        return 0
+    at: int = 4
+    n: int = 4
+    if fam == 6:
+        at = 8
+        n = 16
+    bits: int = 0
+    i: int = 0
+    while i < n:
+        b: int = mem.read_u8(mask + at + i)
+        if b == 255:
+            bits += 8
+        else:
+            while (b & 128) != 0:
+                bits += 1
+                b = (b << 1) & 255
+            return bits
+        i += 1
+    return bits
+
+def sys_ifaces() -> list[int]:
+    """Network interfaces. Result: [count or -code], then per interface:
+    index, flags (SYS_IF_* bits), mtu, hw length, hw bytes, name length, name bytes,
+    address count, then per address: family (4 or 6), 16 octets, prefix length, scope id."""
+    out: list[int] = []
+    s: int = _s()
+    mem.write_u64(s + _O_RES, 0)
+    if int(_l_getifaddrs(s + _O_RES)) != 0:
+        out.append(_fail())
+        return out
+    head: int = mem.read_u64(s + _O_RES)
+    # pass 1: the names in order of first appearance
+    names: list[str] = []
+    ai: int = head
+    while ai != 0:
+        nm: int = mem.read_u64(ai + 8)
+        k: int = 0
+        txt: str = ""
+        while mem.read_u8(nm + k) != 0 and k < 16:
+            txt = txt + chr(mem.read_u8(nm + k))
+            k += 1
+        seen: bool = False
+        q: int = 0
+        while q < len(names):
+            if names[q] == txt:
+                seen = True
+            q += 1
+        if not seen:
+            names.append(txt)
+        ai = mem.read_u64(ai + 0)
+    sock: int = int(_l_socket(i32(2), i32(2 | 524288), i32(0)))
+    out.append(len(names))
+    n: int = 0
+    while n < len(names):
+        want: str = names[n]
+        index: int = 0
+        flags: int = 0
+        hwlen: int = 0
+        hw: list[int] = []
+        addrs: list[int] = []
+        naddr: int = 0
+        a2: int = head
+        while a2 != 0:
+            nm2: int = mem.read_u64(a2 + 8)
+            k2: int = 0
+            t2: str = ""
+            while mem.read_u8(nm2 + k2) != 0 and k2 < 16:
+                t2 = t2 + chr(mem.read_u8(nm2 + k2))
+                k2 += 1
+            if t2 == want:
+                fl: int = mem.read_u32(a2 + 16)
+                flags = 0
+                if (fl & 1) != 0:
+                    flags = flags | SYS_IF_UP
+                if (fl & 2) != 0:
+                    flags = flags | SYS_IF_BROADCAST
+                if (fl & 8) != 0:
+                    flags = flags | SYS_IF_LOOPBACK
+                if (fl & 16) != 0:
+                    flags = flags | SYS_IF_POINTTOPOINT
+                if (fl & 64) != 0:
+                    flags = flags | SYS_IF_RUNNING
+                if (fl & 4096) != 0:
+                    flags = flags | SYS_IF_MULTICAST
+                sa: int = mem.read_u64(a2 + 24)
+                if sa != 0:
+                    fam: int = mem.read_u16(sa)
+                    if fam == 17:
+                        index = mem.read_i32(sa + 4)
+                        hwlen = mem.read_u8(sa + 11)
+                        hw = []
+                        z: int = 0
+                        while z < hwlen:
+                            hw.append(mem.read_u8(sa + 12 + z))
+                            z += 1
+                    elif fam == 2:
+                        addrs.append(4)
+                        j: int = 0
+                        while j < 4:
+                            addrs.append(mem.read_u8(sa + 4 + j))
+                            j += 1
+                        while j < 16:
+                            addrs.append(0)
+                            j += 1
+                        addrs.append(_ifa_prefix(mem.read_u64(a2 + 32), 4))
+                        addrs.append(0)
+                        naddr += 1
+                    elif fam == 10:
+                        addrs.append(6)
+                        j2: int = 0
+                        while j2 < 16:
+                            addrs.append(mem.read_u8(sa + 8 + j2))
+                            j2 += 1
+                        addrs.append(_ifa_prefix(mem.read_u64(a2 + 32), 6))
+                        addrs.append(mem.read_u32(sa + 24))
+                        naddr += 1
+            a2 = mem.read_u64(a2 + 0)
+        mtu: int = 0
+        if sock >= 0:
+            ni: int = 0
+            while ni < len(want):
+                mem.write_u8(s + _O_MISC + ni, ord(want[ni]))
+                ni += 1
+            mem.write_u8(s + _O_MISC + ni, 0)
+            while ni < 40:
+                ni += 1
+                mem.write_u8(s + _O_MISC + ni, 0)
+            if int(_l_ioctl(i32(sock), 35105, s + _O_MISC)) == 0:      # SIOCGIFMTU
+                mtu = mem.read_i32(s + _O_MISC + 16)
+        out.append(index)
+        out.append(flags)
+        out.append(mtu)
+        out.append(hwlen)
+        w: int = 0
+        while w < hwlen:
+            out.append(hw[w])
+            w += 1
+        out.append(len(want))
+        w = 0
+        while w < len(want):
+            out.append(ord(want[w]))
+            w += 1
+        out.append(naddr)
+        w = 0
+        while w < len(addrs):
+            out.append(addrs[w])
+            w += 1
+        n += 1
+    if sock >= 0:
+        _l_close(i32(sock))
+    _l_freeifaddrs(head)
     return out

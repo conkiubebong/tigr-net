@@ -18,17 +18,20 @@
 
 import mem
 import time
-from tigr_net.errors import NET_E_WOULDBLOCK, NET_E_TIMEOUT, NET_E_REFUSED, NET_E_RESET, NET_E_ABORTED, NET_E_ADDRINUSE, NET_E_ADDRNOTAVAIL, NET_E_NETUNREACH, NET_E_HOSTUNREACH, NET_E_NOTCONN, NET_E_PIPE, NET_E_INVAL, NET_E_ACCESS, NET_E_MFILE, NET_E_NOBUFS, NET_E_MSGSIZE, NET_E_NOHOST, NET_E_UNSUPPORTED, NET_E_INTR, NET_E_AGAIN, NET_E_OTHER
+from tigr_net.errors import NET_E_WOULDBLOCK, NET_E_TIMEOUT, NET_E_REFUSED, NET_E_RESET, NET_E_ABORTED, NET_E_ADDRINUSE, NET_E_ADDRNOTAVAIL, NET_E_NETUNREACH, NET_E_HOSTUNREACH, NET_E_NOTCONN, NET_E_PIPE, NET_E_INVAL, NET_E_ACCESS, NET_E_MFILE, NET_E_NOBUFS, NET_E_MSGSIZE, NET_E_NOHOST, NET_E_UNSUPPORTED, NET_E_INTR, NET_E_AGAIN, NET_E_NOENT, NET_E_NODEV, NET_E_OTHER
 
 SYS_NAME: str = "windows"
 SYS_AF_INET: int = 2
 SYS_AF_INET6: int = 23
+SYS_AF_UNIX: int = 1
 SYS_SA_V4: int = 16
 SYS_SA_V6: int = 28
-SYS_SA_MAX: int = 28
+SYS_SA_UN: int = 110            # sizeof(sockaddr_un)
+SYS_SA_MAX: int = 110           # largest sockaddr this layer returns
 
 SYS_STREAM: int = 1
 SYS_DGRAM: int = 2
+SYS_RAW: int = 3
 
 SYS_EV_READ: int = 1
 SYS_EV_WRITE: int = 2
@@ -42,6 +45,21 @@ SYS_OPT_BROADCAST: int = 4
 SYS_OPT_V6ONLY: int = 5
 SYS_OPT_RCVBUF: int = 6
 SYS_OPT_SNDBUF: int = 7
+SYS_OPT_TTL: int = 8
+SYS_OPT_HOPS6: int = 9
+SYS_OPT_MCAST_TTL: int = 10
+SYS_OPT_MCAST_LOOP: int = 11
+SYS_OPT_MARK: int = 12          # not available on Windows
+SYS_OPT_TOS: int = 13
+SYS_OPT_REUSEPORT: int = 14     # not available on Windows
+SYS_OPT_MCAST_HOPS6: int = 15
+SYS_OPT_MCAST_LOOP6: int = 16
+SYS_OPT_KEEPIDLE: int = 17
+SYS_OPT_KEEPINTVL: int = 18
+SYS_OPT_KEEPCNT: int = 19
+SYS_OPT_HDRINCL: int = 20
+SYS_OPT_TCLASS6: int = 21
+SYS_OPT_RECVERR: int = 22       # not available on Windows
 
 SYS_SHUT_RD: int = 0
 SYS_SHUT_WR: int = 1
@@ -49,23 +67,33 @@ SYS_SHUT_BOTH: int = 2
 
 SYS_CHUNK: int = 65536          # largest single send / recv
 
+# interface flag bits as returned by sys_ifaces (portable, see tigr_net.sock IFACE_*)
+SYS_IF_UP: int = 1
+SYS_IF_BROADCAST: int = 2
+SYS_IF_LOOPBACK: int = 4
+SYS_IF_POINTTOPOINT: int = 8
+SYS_IF_MULTICAST: int = 16
+SYS_IF_RUNNING: int = 32
+
 # scratch block layout (offsets)
-_O_SA1: int = 0                 # 64: sockaddr in
-_O_SA2: int = 64                # 64: sockaddr out
-_O_LEN: int = 128               # 32: int cells (length, option value, ioctl value, bytes returned)
-_O_HINT: int = 160              # 48: addrinfo hints
-_O_RES: int = 208               # 8: addrinfo* result
-_O_STR: int = 256               # 256: host name as C string
-_O_FDW: int = 512               # 520: fd_set (write)
-_O_FDE: int = 1040              # 520: fd_set (except)
-_O_TV: int = 1568               # 8: timeval
-_O_POLL: int = 1600             # 16 * 256: WSAPOLLFD array
+_O_SA1: int = 0                 # 128: sockaddr in
+_O_SA2: int = 128               # 128: sockaddr out
+_O_LEN: int = 256               # 64: int cells (length, option value, ioctl value, bytes returned)
+_O_HINT: int = 336              # 48: addrinfo hints
+_O_RES: int = 384               # 8: addrinfo* result
+_O_STR: int = 512               # 256: host name as C string
+_O_FDW: int = 768               # 520: fd_set (write)
+_O_FDE: int = 1296              # 520: fd_set (except)
+_O_TV: int = 1824               # 8: timeval
+_O_MISC: int = 1840             # 512: mreq, option values
+_O_POLL1: int = 2352            # 16: one WSAPOLLFD
 _O_DATA: int = 8192             # SYS_CHUNK bytes of payload
 _SCRATCH: int = 8192 + 65536
 
-# _ST[0] initialised, [1] scratch block address, [2] last OS error
-_ST: list[int] = [0, 0, 0]
-
+# _ST[0] initialised, [1] scratch block address, [2] last OS error, [3] length of the last
+# returned sockaddr, [4] WSAPOLLFD capacity, [5] WSAPOLLFD array address, [6]/[7] level/name
+# of the last mapped option
+_ST: list[int] = [0, 0, 0, 0, 0, 0, 0, 0]
 @extern("C", dll="ws2_32.dll", name="WSAStartup")
 def _w_WSAStartup(version: u16, data: int) -> i32:
     pass
@@ -150,6 +178,18 @@ def _w_WSAPoll(fds: int, n: u32, timeout: i32) -> i32:
 def _w_select(nfds: i32, r: int, w: int, e: int, tv: int) -> i32:
     pass
 
+@extern("C", dll="kernel32.dll", name="Sleep")
+def _w_Sleep(ms: u32) -> None:
+    pass
+
+@extern("C", dll="kernel32.dll", name="DeleteFileA")
+def _w_DeleteFileA(path: int) -> i32:
+    pass
+
+@extern("C", dll="iphlpapi.dll", name="GetAdaptersAddresses")
+def _w_GetAdaptersAddresses(family: u32, flags: u32, reserved: int, addrs: int, size: int) -> u32:
+    pass
+
 @extern("C", dll="ws2_32.dll", name="getaddrinfo")
 def _w_getaddrinfo(node: int, service: int, hints: int, res: int) -> i32:
     pass
@@ -203,8 +243,10 @@ def _map_wsa(e: int) -> int:
         return NET_E_NOBUFS
     if e == 10040:
         return NET_E_MSGSIZE
-    if e == 10047 or e == 10043 or e == 10044 or e == 10046:
+    if e == 10047 or e == 10043 or e == 10044 or e == 10046 or e == 10042:
         return NET_E_UNSUPPORTED
+    if e == 2 or e == 3:
+        return NET_E_NOENT
     if e == 11002:
         return NET_E_AGAIN
     if e == 11001 or e == 11003 or e == 11004:
@@ -237,18 +279,33 @@ def sys_now_ms() -> int:
     """Monotonic milliseconds."""
     return int(time.monotonic() * 1000.0)
 
-def sys_socket(fam: int, kind: int) -> int:
-    """A new non-blocking socket: handle >= 0 or -code. fam 4 or 6."""
+def sys_sleep(ms: int) -> None:
+    """Sleep without holding a socket."""
+    _w_Sleep(u32(ms))
+
+def sys_socket_proto(fam: int, kind: int, proto: int) -> int:
+    """A new non-blocking socket: handle >= 0 or -code. fam 4, 6 or 1 (Unix domain, stream
+    only); kind SYS_STREAM, SYS_DGRAM or SYS_RAW; proto the IP protocol number (0: default).
+    An unprivileged ICMP datagram socket does not exist on Windows."""
     st: int = sys_init()
     if st < 0:
         return st
     af: int = SYS_AF_INET
     if fam == 6:
         af = SYS_AF_INET6
-    proto: int = 6
-    if kind == SYS_DGRAM:
-        proto = 17
-    fd: int = _w_socket(i32(af), i32(kind), i32(proto))
+    elif fam == 1:
+        af = SYS_AF_UNIX
+        if kind != SYS_STREAM:
+            return -NET_E_UNSUPPORTED
+    if kind == SYS_DGRAM and (proto == 1 or proto == 58):
+        return -NET_E_UNSUPPORTED
+    p: int = proto
+    if p == 0 and fam != 1:
+        if kind == SYS_STREAM:
+            p = 6
+        elif kind == SYS_DGRAM:
+            p = 17
+    fd: int = _w_socket(i32(af), i32(kind), i32(p))
     if fd == -1:
         return _fail()
     s: int = _s()
@@ -262,6 +319,27 @@ def sys_socket(fam: int, kind: int) -> int:
         _w_WSAIoctl(fd, u32(2550136844), s + _O_LEN, u32(4), 0, u32(0), s + _O_LEN + 8, 0, 0)   # SIO_UDP_CONNRESET
     return fd
 
+def sys_socket(fam: int, kind: int) -> int:
+    """sys_socket_proto with the default protocol."""
+    return sys_socket_proto(fam, kind, 0)
+
+def sys_socketpair(kind: int, out: list[int]) -> int:
+    """Not available on Windows."""
+    return -NET_E_UNSUPPORTED
+
+def sys_unlink(path: str) -> int:
+    """Remove a file (a Unix socket path)."""
+    s: int = _s()
+    raw: list[u8] = path.encode_utf8z()
+    if len(raw) > 255:
+        return -NET_E_INVAL
+    i: int = 0
+    while i < len(raw):
+        mem.write_u8(s + _O_STR + i, int(raw[i]))
+        i += 1
+    if int(_w_DeleteFileA(s + _O_STR)) == 0:
+        return -NET_E_NOENT
+    return 0
 def sys_close(fd: int) -> int:
     if int(_w_closesocket(fd)) != 0:
         return _fail()
@@ -277,12 +355,20 @@ def _put_sa(sa: list[u8], at: int) -> None:
         i += 1
 
 def _get_sa(sa: list[u8], at: int, n: int) -> None:
+    """Copy the sockaddr the last call stored at `at` (its length is in the length cell)."""
     s: int = _s()
+    ln: int = mem.read_u32(s + _O_LEN)
+    if ln > n:
+        ln = n
+    _ST[3] = ln
     i: int = 0
-    while i < n and i < len(sa):
+    while i < ln and i < len(sa):
         sa[i] = u8(mem.read_u8(s + at + i))
         i += 1
 
+def sys_last_salen() -> int:
+    """Length in bytes of the sockaddr the last accept / recvfrom / local / peer returned."""
+    return _ST[3]
 def sys_connect(fd: int, sa: list[u8]) -> int:
     """0 connected, 1 in progress (wait with sys_connect_wait), or -code."""
     _put_sa(sa, _O_SA1)
@@ -341,7 +427,7 @@ def sys_listen(fd: int, backlog: int) -> int:
 def sys_accept(fd: int, sa_out: list[u8]) -> int:
     """A new non-blocking socket with the peer address in sa_out, -NET_E_WOULDBLOCK, or -code."""
     s: int = _s()
-    mem.write_i32(s + _O_LEN, 64)
+    mem.write_i32(s + _O_LEN, 128)
     r: int = _w_accept(fd, s + _O_SA2, s + _O_LEN)
     if r == -1:
         return _fail()
@@ -350,7 +436,7 @@ def sys_accept(fd: int, sa_out: list[u8]) -> int:
         e: int = _fail()
         _w_closesocket(r)
         return e
-    _get_sa(sa_out, _O_SA2, SYS_SA_MAX)
+    _get_sa(sa_out, _O_SA2, 128)
     return r
 
 def _in_copy(buf: list[u8], off: int, n: int) -> None:
@@ -402,37 +488,39 @@ def sys_recvfrom(fd: int, buf: list[u8], off: int, n: int, sa_out: list[u8]) -> 
     if n > SYS_CHUNK:
         n = SYS_CHUNK
     s: int = _s()
-    mem.write_i32(s + _O_LEN, 64)
+    mem.write_i32(s + _O_LEN, 128)
     r: int = int(_w_recvfrom(fd, s + _O_DATA, i32(n), i32(0), s + _O_SA2, s + _O_LEN))
     if r < 0:
         if int(_w_WSAGetLastError()) == 10040:      # WSAEMSGSIZE: the datagram was cut to n bytes
-            _get_sa(sa_out, _O_SA2, SYS_SA_MAX)
+            _get_sa(sa_out, _O_SA2, 128)
             _out_copy(buf, off, n)
             return n
         return _fail()
-    _get_sa(sa_out, _O_SA2, SYS_SA_MAX)
+    _get_sa(sa_out, _O_SA2, 128)
     _out_copy(buf, off, r)
     return r
 
 def sys_local(fd: int, sa_out: list[u8]) -> int:
     s: int = _s()
-    mem.write_i32(s + _O_LEN, 64)
+    mem.write_i32(s + _O_LEN, 128)
     if int(_w_getsockname(fd, s + _O_SA2, s + _O_LEN)) != 0:
         return _fail()
-    _get_sa(sa_out, _O_SA2, SYS_SA_MAX)
+    _get_sa(sa_out, _O_SA2, 128)
     return 0
 
 def sys_peer(fd: int, sa_out: list[u8]) -> int:
     s: int = _s()
-    mem.write_i32(s + _O_LEN, 64)
+    mem.write_i32(s + _O_LEN, 128)
     if int(_w_getpeername(fd, s + _O_SA2, s + _O_LEN)) != 0:
         return _fail()
-    _get_sa(sa_out, _O_SA2, SYS_SA_MAX)
+    _get_sa(sa_out, _O_SA2, 128)
     return 0
 
 # ----------------------------------------------------------------- options ---
 
-def sys_set_opt(fd: int, opt: int, value: int) -> int:
+def _opt_map(opt: int) -> int:
+    """Winsock (level, name) of a portable option, left in _ST[6] and _ST[7]; 0 or -code
+    (-NET_E_UNSUPPORTED for options Windows does not have)."""
     level: int = 65535
     name: int = 0
     if opt == SYS_OPT_NODELAY:
@@ -451,42 +539,125 @@ def sys_set_opt(fd: int, opt: int, value: int) -> int:
         name = 4098
     elif opt == SYS_OPT_SNDBUF:
         name = 4097
+    elif opt == SYS_OPT_TTL:
+        level = 0
+        name = 4
+    elif opt == SYS_OPT_HOPS6:
+        level = 41
+        name = 4
+    elif opt == SYS_OPT_MCAST_TTL:
+        level = 0
+        name = 10
+    elif opt == SYS_OPT_MCAST_LOOP:
+        level = 0
+        name = 11
+    elif opt == SYS_OPT_TOS:
+        level = 0
+        name = 3
+    elif opt == SYS_OPT_MCAST_HOPS6:
+        level = 41
+        name = 10
+    elif opt == SYS_OPT_MCAST_LOOP6:
+        level = 41
+        name = 11
+    elif opt == SYS_OPT_KEEPIDLE:
+        level = 6
+        name = 3
+    elif opt == SYS_OPT_KEEPINTVL:
+        level = 6
+        name = 17
+    elif opt == SYS_OPT_KEEPCNT:
+        level = 6
+        name = 16
+    elif opt == SYS_OPT_HDRINCL:
+        level = 0
+        name = 2
+    elif opt == SYS_OPT_TCLASS6:
+        level = 41
+        name = 39
+    elif opt == SYS_OPT_MARK or opt == SYS_OPT_REUSEPORT or opt == SYS_OPT_RECVERR:
+        return -NET_E_UNSUPPORTED
     else:
         return -NET_E_INVAL
+    _ST[6] = level
+    _ST[7] = name
+    return 0
+
+def sys_set_opt(fd: int, opt: int, value: int) -> int:
+    """Set an integer socket option (SYS_OPT_*): 0 or -code."""
+    m: int = _opt_map(opt)
+    if m < 0:
+        return m
     s: int = _s()
     mem.write_i32(s + _O_LEN + 8, value)
-    if int(_w_setsockopt(fd, i32(level), i32(name), s + _O_LEN + 8, i32(4))) != 0:
+    if int(_w_setsockopt(fd, i32(_ST[6]), i32(_ST[7]), s + _O_LEN + 8, i32(4))) != 0:
         return _fail()
     return 0
 
 def sys_get_opt(fd: int, opt: int) -> int:
-    level: int = 65535
-    name: int = 0
-    if opt == SYS_OPT_NODELAY:
-        level = 6
-        name = 1
-    elif opt == SYS_OPT_REUSEADDR:
-        name = 4
-    elif opt == SYS_OPT_KEEPALIVE:
-        name = 8
-    elif opt == SYS_OPT_BROADCAST:
-        name = 32
-    elif opt == SYS_OPT_V6ONLY:
-        level = 41
-        name = 27
-    elif opt == SYS_OPT_RCVBUF:
-        name = 4098
-    elif opt == SYS_OPT_SNDBUF:
-        name = 4097
-    else:
-        return -NET_E_INVAL
+    """Read an integer socket option: its value or -code."""
+    m: int = _opt_map(opt)
+    if m < 0:
+        return m
     s: int = _s()
     mem.write_i32(s + _O_LEN, 4)
     mem.write_i32(s + _O_LEN + 8, 0)
-    if int(_w_getsockopt(fd, i32(level), i32(name), s + _O_LEN + 8, s + _O_LEN)) != 0:
+    if int(_w_getsockopt(fd, i32(_ST[6]), i32(_ST[7]), s + _O_LEN + 8, s + _O_LEN)) != 0:
         return _fail()
     return mem.read_i32(s + _O_LEN + 8)
 
+def sys_bind_device(fd: int, name: str) -> int:
+    """SO_BINDTODEVICE does not exist on Windows."""
+    return -NET_E_UNSUPPORTED
+
+def sys_set_mcast_if(fd: int, fam: int, ifindex: int) -> int:
+    """Outgoing interface of multicast datagrams (by index)."""
+    s: int = _s()
+    if fam == 6:
+        mem.write_i32(s + _O_LEN + 8, ifindex)
+        if int(_w_setsockopt(fd, i32(41), i32(9), s + _O_LEN + 8, i32(4))) != 0:
+            return _fail()
+        return 0
+    # IPv4: the interface index as an address 0.0.0.<index> in network byte order
+    mem.write_u8(s + _O_MISC, 0)
+    mem.write_u8(s + _O_MISC + 1, 0)
+    mem.write_u8(s + _O_MISC + 2, (ifindex >> 8) & 255)
+    mem.write_u8(s + _O_MISC + 3, ifindex & 255)
+    if int(_w_setsockopt(fd, i32(0), i32(9), s + _O_MISC, i32(4))) != 0:
+        return _fail()
+    return 0
+
+def sys_mcast(fd: int, join: bool, group: list[int], ifindex: int) -> int:
+    """Join or leave a multicast group (4 or 16 address octets) on an interface index (0: the
+    system chooses)."""
+    s: int = _s()
+    i: int = 0
+    if len(group) == 4:
+        while i < 4:
+            mem.write_u8(s + _O_MISC + i, group[i])
+            i += 1
+        mem.write_u8(s + _O_MISC + 4, 0)
+        mem.write_u8(s + _O_MISC + 5, 0)
+        mem.write_u8(s + _O_MISC + 6, (ifindex >> 8) & 255)
+        mem.write_u8(s + _O_MISC + 7, ifindex & 255)
+        name: int = 12
+        if not join:
+            name = 13
+        if int(_w_setsockopt(fd, i32(0), i32(name), s + _O_MISC, i32(8))) != 0:
+            return _fail()
+        return 0
+    if len(group) == 16:
+        while i < 16:
+            mem.write_u8(s + _O_MISC + i, group[i])
+            i += 1
+        mem.write_u32(s + _O_MISC + 16, ifindex)
+        name6: int = 12
+        if not join:
+            name6 = 13
+        if int(_w_setsockopt(fd, i32(41), i32(name6), s + _O_MISC, i32(20))) != 0:
+            return _fail()
+        return 0
+    return -NET_E_INVAL
 def sys_shutdown(fd: int, how: int) -> int:
     if int(_w_shutdown(fd, i32(how))) != 0:
         return _fail()
@@ -514,22 +685,40 @@ def _ev_out(x: int) -> int:
         o = o | SYS_EV_HUP
     return o
 
+def _poll_buf(n: int) -> int:
+    """The WSAPOLLFD array, grown to hold n entries (16 bytes each); 0 when memory ran out."""
+    if n > _ST[4]:
+        cap: int = _ST[4] * 2
+        if cap < 256:
+            cap = 256
+        while cap < n:
+            cap = cap * 2
+        p: int = mem.alloc(cap * 16)
+        if p == 0:
+            return 0
+        if _ST[5] != 0:
+            mem.free(_ST[5])
+        _ST[5] = p
+        _ST[4] = cap
+    return _ST[5]
+
 def sys_poll(fds: list[int], ev: list[int], rev: list[int], n: int, timeout_ms: int) -> int:
-    """Wait for readiness of fds[0..n) (n <= 255). `ev` holds SYS_EV_READ / SYS_EV_WRITE
+    """Wait for readiness of fds[0..n) (any n). `ev` holds SYS_EV_READ / SYS_EV_WRITE
     interest bits, `rev` receives SYS_EV_* result bits. Returns the number of ready
     sockets, 0 on timeout, or -code. timeout_ms < 0 waits forever."""
-    if n > 255:
-        return -NET_E_INVAL
-    s: int = _s()
-    b: int = s + _O_POLL
+    if n == 0:
+        if timeout_ms > 0:
+            sys_sleep(timeout_ms)
+        return 0
+    b: int = _poll_buf(n)
+    if b == 0:
+        return -NET_E_NOBUFS
     i: int = 0
     while i < n:
         mem.write_u64(b + 16 * i, fds[i])
         mem.write_u16(b + 16 * i + 8, _ev_in(ev[i]))
         mem.write_u16(b + 16 * i + 10, 0)
         i += 1
-    if n == 0:
-        return 0
     r: int = int(_w_WSAPoll(b, u32(n), i32(timeout_ms)))
     if r < 0:
         return _fail()
@@ -542,7 +731,7 @@ def sys_poll(fds: list[int], ev: list[int], rev: list[int], n: int, timeout_ms: 
 def sys_wait(fd: int, events: int, timeout_ms: int) -> int:
     """Wait on one socket: result bits (SYS_EV_*), 0 on timeout, or -code."""
     s: int = _s()
-    b: int = s + _O_POLL + 16 * 255
+    b: int = s + _O_POLL1
     mem.write_u64(b, fd)
     mem.write_u16(b + 8, _ev_in(events))
     mem.write_u16(b + 10, 0)
@@ -552,7 +741,6 @@ def sys_wait(fd: int, events: int, timeout_ms: int) -> int:
     if r == 0:
         return 0
     return _ev_out(mem.read_u16(b + 10))
-
 # ----------------------------------------------------------------- resolve ---
 
 def sys_resolve(host: str, fam: int) -> list[int]:
@@ -617,4 +805,165 @@ def sys_resolve(host: str, fam: int) -> list[int]:
     while k < len(recs):
         out.append(recs[k])
         k += 1
+    return out
+
+def sys_resolve_begin(host: str, fam: int) -> int:
+    """Winsock's asynchronous lookup (GetAddrInfoEx with an overlapped result) is not wired up
+    here: the caller falls back to the blocking lookup."""
+    return -NET_E_UNSUPPORTED
+
+def sys_resolve_poll(job: int) -> list[int]:
+    out: list[int] = []
+    out.append(-NET_E_UNSUPPORTED)
+    return out
+
+def sys_resolve_end(job: int) -> None:
+    pass
+
+# -------------------------------------------------------------- interfaces ---
+
+def _wstr_bytes(p: int, out: list[int]) -> None:
+    """Append the UTF-8 bytes of the NUL-terminated UTF-16 string at p (counted first)."""
+    units: list[int] = []
+    k: int = 0
+    while mem.read_u16(p + 2 * k) != 0 and k < 128:
+        units.append(mem.read_u16(p + 2 * k))
+        k += 1
+    bytes: list[int] = []
+    j: int = 0
+    while j < len(units):
+        c: int = units[j]
+        if c >= 55296 and c < 56320 and j + 1 < len(units):
+            c = 65536 + ((c - 55296) << 10) + (units[j + 1] - 56320)
+            j += 1
+        if c < 128:
+            bytes.append(c)
+        elif c < 2048:
+            bytes.append(192 | (c >> 6))
+            bytes.append(128 | (c & 63))
+        elif c < 65536:
+            bytes.append(224 | (c >> 12))
+            bytes.append(128 | ((c >> 6) & 63))
+            bytes.append(128 | (c & 63))
+        else:
+            bytes.append(240 | (c >> 18))
+            bytes.append(128 | ((c >> 12) & 63))
+            bytes.append(128 | ((c >> 6) & 63))
+            bytes.append(128 | (c & 63))
+        j += 1
+    out.append(len(bytes))
+    j = 0
+    while j < len(bytes):
+        out.append(bytes[j])
+        j += 1
+
+def sys_ifaces() -> list[int]:
+    """Network interfaces (GetAdaptersAddresses). Same record format as the Linux layer:
+    [count or -code], then per interface: index, flags (SYS_IF_* bits), mtu, hw length, hw
+    bytes, name length, name bytes (UTF-8 of the friendly name), address count, then per
+    address: family (4 or 6), 16 octets, prefix length, scope id."""
+    out: list[int] = []
+    s: int = _s()
+    size: int = 32768
+    buf: int = 0
+    rc: int = 111
+    tries: int = 0
+    while rc == 111 and tries < 4:
+        if buf != 0:
+            mem.free(buf)
+        buf = mem.alloc(size)
+        mem.write_u32(s + _O_LEN, size)
+        rc = int(_w_GetAdaptersAddresses(u32(0), u32(14), 0, buf, s + _O_LEN))
+        if rc == 111:
+            size = mem.read_u32(s + _O_LEN) + 4096
+        tries += 1
+    if rc != 0:
+        if buf != 0:
+            mem.free(buf)
+        out.append(-NET_E_OTHER)
+        return out
+    count: int = 0
+    recs: list[int] = []
+    a: int = buf
+    while a != 0:
+        index: int = mem.read_u32(a + 4)
+        if index == 0:
+            index = mem.read_u32(a + 108)
+        oper: int = mem.read_u32(a + 104)
+        typ: int = mem.read_u32(a + 100)
+        aflags: int = mem.read_u32(a + 92)
+        flags: int = 0
+        if oper == 1:
+            flags = flags | SYS_IF_UP | SYS_IF_RUNNING
+        if typ == 24:
+            flags = flags | SYS_IF_LOOPBACK
+        elif typ == 6 or typ == 71:
+            flags = flags | SYS_IF_BROADCAST
+        elif typ == 23 or typ == 131:
+            flags = flags | SYS_IF_POINTTOPOINT
+        if (aflags & 16) == 0:
+            flags = flags | SYS_IF_MULTICAST
+        recs.append(index)
+        recs.append(flags)
+        recs.append(mem.read_u32(a + 96))
+        hl: int = mem.read_u32(a + 88)
+        if hl > 8:
+            hl = 8
+        recs.append(hl)
+        h: int = 0
+        while h < hl:
+            recs.append(mem.read_u8(a + 80 + h))
+            h += 1
+        _wstr_bytes(mem.read_u64(a + 72), recs)
+        # unicast addresses
+        na: int = 0
+        arecs: list[int] = []
+        u: int = mem.read_u64(a + 24)
+        while u != 0:
+            sa: int = mem.read_u64(u + 16)
+            fam: int = 0
+            if sa != 0:
+                fam = mem.read_u16(sa)
+            plen: int = mem.read_u8(u + 52)
+            if fam == 2:
+                arecs.append(4)
+                q: int = 0
+                while q < 4:
+                    arecs.append(mem.read_u8(sa + 4 + q))
+                    q += 1
+                while q < 16:
+                    arecs.append(0)
+                    q += 1
+                if plen > 32:
+                    plen = 32
+                    if mem.read_u8(sa + 4) == 127:
+                        plen = 8               # the loopback address reports 255
+                arecs.append(plen)
+                arecs.append(0)
+                na += 1
+            elif fam == 23:
+                arecs.append(6)
+                q2: int = 0
+                while q2 < 16:
+                    arecs.append(mem.read_u8(sa + 8 + q2))
+                    q2 += 1
+                if plen > 128:
+                    plen = 128
+                arecs.append(plen)
+                arecs.append(mem.read_u32(sa + 24))
+                na += 1
+            u = mem.read_u64(u + 8)
+        recs.append(na)
+        z: int = 0
+        while z < len(arecs):
+            recs.append(arecs[z])
+            z += 1
+        count += 1
+        a = mem.read_u64(a + 8)
+    mem.free(buf)
+    out.append(count)
+    z2: int = 0
+    while z2 < len(recs):
+        out.append(recs[z2])
+        z2 += 1
     return out

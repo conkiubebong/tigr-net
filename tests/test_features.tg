@@ -1,0 +1,317 @@
+# tigr-net 0.2 features on real sockets: options, SockOpts, Unix domain sockets, interface
+# listing, a Poller with more than 255 sockets, non-blocking dial and lookups.
+# Needs no privilege. The privileged parts (raw sockets, SO_BINDTODEVICE, multicast between
+# namespaces) are in tests/test_privileged.tg. Native build only, see tests/run_tests.ps1.
+from testkit import check, check_eq, check_str, finish
+from tigr_net import Conn, Listener, PacketConn, Poller, SockAddr, SockOpts, Iface, Resolved, ResolveJob, IpAddr, listen, dial, listen_packet, dial_udp, resolve, now_ms, err_name, platform, parse_ip, parse_prefix
+from tigr_net import NET_E_BADADDR, NET_E_ACCESS, NET_E_TIMEOUT, NET_E_WOULDBLOCK, NET_E_REFUSED, NET_E_NOENT, NET_E_ADDRINUSE, NET_E_UNSUPPORTED, NET_E_INVAL, READABLE, WRITABLE, EV_READ, EV_WRITE
+from tigr_net import OPT_KEEPALIVE, OPT_NODELAY, OPT_RCVBUF, OPT_SNDBUF, OPT_TTL, OPT_TOS, OPT_KEEPIDLE, OPT_KEEPCNT, OPT_REUSEPORT, OPT_V6ONLY
+from tigr_net import dial_begin, dial_ips, dial_opts, listen_opts, listen_packet_opts, dial_unix, listen_unix, listen_unixgram, listen_ip, listen_icmp_dgram, ip_protocol, dial_unixgram, unix_pair, interfaces, interface_by_name, interface_by_index, interface_addrs, hosts_set, hosts_get, resolve_start, set_option, get_option, bind_to_device, IFACE_UP, IFACE_LOOPBACK
+from tigr_net._buf import zeros
+
+IS_LINUX: bool = platform() == "linux"
+
+def text_of(buf: list[u8], n: int) -> str:
+    out: list[u8] = []
+    i: int = 0
+    while i < n:
+        out.append(buf[i])
+        i += 1
+    out.append(u8(0))
+    return out.decode_utf8()
+
+# ---------------------------------------------------------------- options ---
+ln: Listener = listen("127.0.0.1:0", 8)
+port: int = ln.addr().port
+c: Conn = dial("127.0.0.1:" + str(port), 3000)
+check_eq(c.err, 0, "dial " + err_name(c.err))
+s: Conn = ln.accept()
+check_eq(c.set_keepalive(True), 0, "set_keepalive")
+check(c.get_opt(OPT_KEEPALIVE) > 0, "keepalive reads back on")
+check_eq(c.set_nodelay(False), 0, "nodelay off")
+check_eq(c.get_opt(OPT_NODELAY), 0, "nodelay reads back off")
+check_eq(c.set_opt(OPT_NODELAY, 1), 0, "set_opt nodelay on")
+check(c.get_opt(OPT_NODELAY) != 0, "nodelay on")
+check_eq(c.set_buffers(65536, 65536), 0, "set_buffers")
+check(c.get_opt(OPT_RCVBUF) >= 65536, "rcvbuf at least what was asked")
+check(c.get_opt(OPT_SNDBUF) >= 65536, "sndbuf at least what was asked")
+check_eq(c.set_ttl(37), 0, "set_ttl")
+check_eq(c.get_opt(OPT_TTL), 37, "ttl reads back")
+check_eq(c.set_opt(OPT_TOS, 16), 0, "set tos")
+check_eq(c.get_opt(OPT_TOS), 16, "tos reads back")
+check_eq(c.set_keepalive_period(30, 5, 4), 0, "keepalive period")
+if IS_LINUX:
+    check_eq(c.get_opt(OPT_KEEPIDLE), 30, "keepidle reads back")
+    check_eq(c.get_opt(OPT_KEEPCNT), 4, "keepcnt reads back")
+else:
+    check(c.get_opt(OPT_KEEPIDLE) != 0, "keepidle is accepted on windows")
+check_eq(c.set_opt(9999, 1), -NET_E_INVAL, "unknown option is INVAL")
+check_eq(c.get_opt(9999), -NET_E_INVAL, "unknown option read is INVAL")
+c.close()
+s.close()
+ln.close()
+
+# SockOpts: SO_REUSEPORT lets two listeners share a port on Linux
+if IS_LINUX:
+    o1: SockOpts = SockOpts()
+    o1.reuseport = 1
+    la: Listener = listen_opts("127.0.0.1:0", 8, o1)
+    check_eq(la.err, 0, "listen with reuseport")
+    pa: int = la.addr().port
+    lb: Listener = listen_opts("127.0.0.1:" + str(pa), 8, o1)
+    check_eq(lb.err, 0, "second listener on the same port with reuseport")
+    lc: Listener = listen("127.0.0.1:" + str(pa), 8)
+    check_eq(lc.err, -NET_E_ADDRINUSE, "a listener without reuseport is refused")
+    la.close()
+    lb.close()
+    o2: SockOpts = SockOpts()
+    o2.rcvbuf = 100000
+    o2.ttl = 9
+    pk: PacketConn = listen_packet_opts("127.0.0.1:0", o2)
+    check_eq(pk.err, 0, "listen_packet_opts")
+    check(pk.get_opt(OPT_RCVBUF) >= 100000, "SockOpts rcvbuf applied before bind")
+    check_eq(pk.get_opt(OPT_TTL), 9, "SockOpts ttl applied")
+    pk.close()
+    o3: SockOpts = SockOpts()
+    o3.device = "no-such-if0"
+    bd: Listener = listen_opts("127.0.0.1:0", 8, o3)
+    check(bd.err < 0, "bind to an unknown device fails: " + err_name(bd.err))
+else:
+    o4: SockOpts = SockOpts()
+    o4.reuseport = 1
+    ur: Listener = listen_opts("127.0.0.1:0", 8, o4)
+    check_eq(ur.err, -NET_E_UNSUPPORTED, "reuseport is unsupported on windows")
+    o5: SockOpts = SockOpts()
+    o5.device = "Ethernet"
+    ud: Listener = listen_opts("127.0.0.1:0", 8, o5)
+    check_eq(ud.err, -NET_E_UNSUPPORTED, "bind to device is unsupported on windows")
+
+# ------------------------------------------------------- Unix stream sockets ---
+upath: str = "tn_unix_" + str(now_ms()) + ".sock"
+ul: Listener = listen_unix(upath, 8)
+check_eq(ul.err, 0, "listen_unix " + err_name(ul.err))
+check_str(ul.addr_path(), upath, "listener path")
+dup: Listener = listen_unix(upath, 8)
+check_eq(dup.err, -NET_E_ADDRINUSE, "listen on a taken path is ADDRINUSE")
+uc: Conn = dial_unix(upath, 2000)
+check_eq(uc.err, 0, "dial_unix " + err_name(uc.err))
+us: Conn = ul.accept()
+check_eq(us.err, 0, "accept unix " + err_name(us.err))
+check_str(uc.remote_path(), upath, "client sees the server path")
+check_eq(uc.write_text("ping over unix"), 14, "unix write")
+ubuf: list[u8] = zeros(32)
+check_eq(us.read_full(ubuf, 0, 14), 14, "unix read_full")
+check_str(text_of(ubuf, 14), "ping over unix", "unix payload")
+check_eq(us.write_text("pong"), 4, "unix write back")
+check_eq(uc.read_full(ubuf, 0, 4), 4, "unix read back")
+check_str(text_of(ubuf, 4), "pong", "unix reply")
+us.shutdown_write()
+check_eq(uc.read(ubuf, 0, 8), 0, "end of stream after shutdown_write")
+uc.close()
+us.close()
+ul.close()
+gone: Conn = dial_unix(upath, 500)
+check(gone.err == -NET_E_NOENT or gone.err == -NET_E_REFUSED, "path is removed on close: " + err_name(gone.err))
+check(dial_unix("", 100).err < 0, "empty name is rejected")
+long: str = "x"
+k: int = 0
+while k < 8:
+    long = long + long
+    k += 1
+check(listen_unix(long, 4).err < 0, "a name longer than sun_path is rejected")
+
+if IS_LINUX:
+    ab: str = "@tigr-net-abstract-" + str(now_ms())
+    al: Listener = listen_unix(ab, 4)
+    check_eq(al.err, 0, "abstract listen " + err_name(al.err))
+    check_str(al.addr_path(), ab, "abstract name round trip")
+    ac: Conn = dial_unix(ab, 1000)
+    check_eq(ac.err, 0, "abstract dial")
+    asv: Conn = al.accept()
+    check_eq(ac.write_text("abs"), 3, "abstract write")
+    check_eq(asv.read_full(ubuf, 0, 3), 3, "abstract read")
+    check_str(text_of(ubuf, 3), "abs", "abstract payload")
+    ac.close()
+    asv.close()
+    al.close()
+    check_eq(dial_unix(ab, 200).err, -NET_E_REFUSED, "abstract name is gone after close")
+
+    # datagrams: server bound, client bound so it can be answered
+    sp: str = "tn_dg_" + str(now_ms()) + ".sock"
+    dsv: PacketConn = listen_unixgram(sp)
+    check_eq(dsv.err, 0, "listen_unixgram " + err_name(dsv.err))
+    cp: str = "@tn-dg-client-" + str(now_ms())
+    dcl: PacketConn = dial_unixgram(sp, cp)
+    check_eq(dcl.err, 0, "dial_unixgram " + err_name(dcl.err))
+    check_eq(dcl.write(ubuf, 0, 3), 3, "datagram written")
+    dsv.set_read_deadline(1000)
+    dbuf: list[u8] = zeros(64)
+    check_eq(dsv.recv_from(dbuf, 0, 64), 3, "datagram received")
+    check_str(dsv.from_path, cp, "datagram sender name")
+    check_eq(dsv.send_to_path(dbuf, 0, 2, cp), 2, "reply to the sender name")
+    dcl.set_read_deadline(1000)
+    check_eq(dcl.read(dbuf, 0, 64), 2, "reply received")
+    dcl.close()
+    dsv.close()
+    # automatic abstract name ("" binds the autobind name)
+    au: PacketConn = listen_unixgram("")
+    check_eq(au.err, 0, "autobind datagram socket")
+    check(au.local_path()[0:1] == "@", "autobind name is abstract: " + au.local_path())
+    au.close()
+else:
+    check(listen_unixgram("tn_dg.sock").err < 0, "unix datagram sockets are unsupported on windows")
+
+pair: list[Conn] = unix_pair()
+if IS_LINUX:
+    check_eq(len(pair), 2, "unix_pair gives two Conns")
+    check_eq(pair[0].write_text("pair"), 4, "pair write")
+    check_eq(pair[1].read_full(ubuf, 0, 4), 4, "pair read")
+    check_str(text_of(ubuf, 4), "pair", "pair payload")
+    pair[0].close()
+    pair[1].close()
+else:
+    check_eq(len(pair), 0, "unix_pair is unsupported on windows")
+
+# ------------------------------------ raw sockets: open or refused for lack of privilege ---
+rawt: PacketConn = listen_ip("ip4:icmp", "")
+check(rawt.err == 0 or rawt.err == -NET_E_ACCESS, "raw ip4:icmp opens or is refused with ACCESS: " + err_name(rawt.err))
+if rawt.err == 0:
+    rawt.close()
+check_eq(listen_ip("ip4:no-such-proto", "").err, -NET_E_BADADDR, "unknown protocol name")
+check_eq(listen_ip("udp4", "").err, -NET_E_BADADDR, "network without a protocol")
+check_eq(ip_protocol("ipv6-icmp"), 58, "protocol names")
+check_eq(ip_protocol("47"), 47, "protocol numbers")
+check_eq(ip_protocol("300"), -1, "protocol out of range")
+if not IS_LINUX:
+    check_eq(listen_icmp_dgram(4, "", SockOpts()).err, -NET_E_UNSUPPORTED, "unprivileged ICMP sockets do not exist on windows")
+
+# --------------------------------------------------------------- interfaces ---
+ifs: list[Iface] = interfaces()
+check(len(ifs) >= 1, "at least one interface")
+lo: Iface = Iface()
+i: int = 0
+distinct: bool = True
+while i < len(ifs):
+    f: Iface = ifs[i]
+    if f.is_loopback():
+        lo = f
+    if i > 0 and ifs[i - 1].index >= f.index:
+        distinct = False
+    i += 1
+check(distinct, "interfaces are ordered by unique index")
+check(lo.index > 0, "a loopback interface exists")
+check(lo.is_up(), "loopback is up")
+check(lo.mtu > 0, "loopback has an mtu: " + str(lo.mtu))
+check_eq(len(lo.hw), 0, "loopback has no hardware address")
+check_str(lo.hw_text(), "", "empty hw text")
+seen4: bool = False
+j: int = 0
+while j < len(lo.addrs):
+    if lo.addrs[j].ip.text() == "127.0.0.1":
+        seen4 = True
+        check_eq(lo.addrs[j].bits, 8, "127.0.0.1 has prefix length 8")
+    j += 1
+check(seen4, "loopback carries 127.0.0.1")
+check_eq(interface_by_name(lo.name).index, lo.index, "interface_by_name")
+check_str(interface_by_index(lo.index).name, lo.name, "interface_by_index")
+check_eq(interface_by_name("nope0").index, 0, "unknown name gives index 0")
+check(len(interface_addrs()) >= 1, "interface_addrs")
+check(lo.flags_text().find("loopback", 0) >= 0, "flags_text names loopback: " + lo.flags_text())
+
+# -------------------------------------------- a Poller with more than 255 sockets ---
+many: list[PacketConn] = []
+p: Poller = Poller()
+n: int = 0
+while n < 600:
+    u: PacketConn = listen_packet("127.0.0.1:0")
+    if u.err != 0:
+        break
+    many.append(u)
+    check_eq(p.add(u.fd, n, READABLE), 0, "add " + str(n))
+    n += 1
+check_eq(len(many), 600, "600 UDP sockets opened")
+check_eq(p.count(), 600, "600 registered")
+sender: PacketConn = listen_packet("127.0.0.1:0")
+msg: list[u8] = zeros(4)
+target: SockAddr = many[517].local_addr()
+check_eq(sender.send_to(msg, 0, 4, target), 4, "datagram to socket 517")
+check_eq(p.wait(1000), 1, "one socket ready")
+check_eq(p.token(0), 517, "it is token 517")
+check_eq(p.events(0) & EV_READ, EV_READ, "readable")
+target2: SockAddr = many[599].local_addr()
+check_eq(sender.send_to(msg, 0, 4, target2), 4, "datagram to socket 599")
+check_eq(p.wait(1000), 2, "two sockets ready")
+sender.close()
+n = 0
+while n < len(many):
+    many[n].close()
+    n += 1
+
+# ------------------------------------ non-blocking connect and lookups ---
+srv: Listener = listen("127.0.0.1:0", 8)
+sp2: int = srv.addr().port
+dc: Conn = dial_begin(SockAddr(parse_ip("127.0.0.1"), sp2), SockOpts())
+check_eq(dc.err, 0, "dial_begin " + err_name(dc.err))
+pl: Poller = Poller()
+pl.add(dc.fd, 1, WRITABLE)
+fin: int = 1
+tries: int = 0
+while fin == 1 and tries < 50:
+    pl.wait(100)
+    fin = dc.finish_connect()
+    tries += 1
+check_eq(fin, 0, "finish_connect " + err_name(fin))
+acc: Conn = srv.accept()
+check_eq(acc.err, 0, "server accepted the non-blocking connect")
+check_eq(dc.write_text("nb"), 2, "connected Conn writes")
+dc.close()
+acc.close()
+# connection refused is reported by finish_connect
+port_closed: int = srv.addr().port
+srv.close()
+rc: Conn = dial_begin(SockAddr(parse_ip("127.0.0.1"), port_closed), SockOpts())
+fin = 1
+tries = 0
+while fin == 1 and tries < 100:
+    if rc.err != 0:
+        fin = rc.err
+        break
+    pl2: Poller = Poller()
+    pl2.add(rc.fd, 1, WRITABLE)
+    pl2.wait(100)
+    fin = rc.finish_connect()
+    tries += 1
+check_eq(fin, -NET_E_REFUSED, "finish_connect reports REFUSED, got " + err_name(fin))
+
+# hosts_set: a name the program resolved itself
+srv2: Listener = listen("127.0.0.1:0", 8)
+hosts_set("svc.invalid", [parse_ip("127.0.0.1")])
+check_eq(len(hosts_get("svc.invalid")), 1, "hosts_get")
+hc: Conn = dial("svc.invalid:" + str(srv2.addr().port), 2000)
+check_eq(hc.err, 0, "dial through hosts_set " + err_name(hc.err))
+hc.close()
+hosts_set("svc.invalid", [])
+check_eq(len(hosts_get("svc.invalid")), 0, "hosts_set with an empty list removes")
+check(resolve("svc.invalid").err < 0, "the removed name no longer resolves")
+# dial_ips: first address refuses, the second is the listener
+dd: Conn = dial_ips([parse_ip("127.0.0.1")], srv2.addr().port, 2000, SockOpts())
+check_eq(dd.err, 0, "dial_ips")
+dd.close()
+srv2.close()
+
+# resolve_start: literal and the system's name for this machine
+jl: ResolveJob = resolve_start("10.1.2.3")
+check_eq(jl.poll(), 1, "literal job is done at once")
+check_str(jl.result().ips[0].text(), "10.1.2.3", "literal job result")
+jn: ResolveJob = resolve_start("localhost")
+check_eq(jn.wait(5000), 1, "localhost lookup finishes")
+check_eq(jn.result().err, 0, "localhost lookup result " + err_name(jn.result().err))
+check(len(jn.result().ips) >= 1 and jn.result().ips[0].is_loopback(), "localhost is a loopback address")
+jx: ResolveJob = resolve_start("no-such-host.invalid")
+check_eq(jx.wait(15000), 1, "unknown name lookup finishes")
+check(jx.result().err < 0, "unknown name fails: " + err_name(jx.result().err))
+jc: ResolveJob = resolve_start("another-unknown.invalid")
+jc.cancel()
+check_eq(jc.poll(), 1, "a cancelled job is finished")
+
+finish("test_features")

@@ -27,6 +27,8 @@ NET_E_NOHOST: int = 20          # name resolution failed
 NET_E_UNSUPPORTED: int = 21     # not supported on this system
 NET_E_INTR: int = 22            # interrupted
 NET_E_AGAIN: int = 23           # temporary failure (name resolution), try again
+NET_E_NOENT: int = 24          # no such file or path (Unix socket path)
+NET_E_NODEV: int = 25          # no such network interface
 NET_E_OTHER: int = 99           # any other operating system error
 
 def err_name(r: int) -> str:
@@ -80,6 +82,10 @@ def err_name(r: int) -> str:
         return "INTR"
     if c == NET_E_AGAIN:
         return "AGAIN"
+    if c == NET_E_NOENT:
+        return "NOENT"
+    if c == NET_E_NODEV:
+        return "NODEV"
     return "OTHER"
 
 def is_timeout(r: int) -> bool:

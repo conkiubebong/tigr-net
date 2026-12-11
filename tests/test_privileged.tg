@@ -1,0 +1,198 @@
+# Raw sockets, SO_BINDTODEVICE, multicast and unprivileged ICMP sockets. Needs root (CAP_NET_RAW)
+# and a prepared network namespace: tests/run_privileged.ps1 builds this for linux-x64, creates
+# the namespace "tn-test" in WSL Debian, runs this program in it and removes it. Nothing leaves
+# the machine: every packet goes over the namespace's loopback or a veth pair into a second
+# namespace.
+#
+# Namespace layout (see run_privileged.ps1):  tn-test: lo (up, multicast), veth-a 10.77.0.1/24
+#                                              tn-peer: veth-b 10.77.0.2/24
+from testkit import check, check_eq, check_str, finish
+from tigr_net import PacketConn, SockAddr, SockOpts, IpAddr, Iface, listen_packet, listen_ip, listen_icmp_dgram, listen_packet_opts, parse_ip, err_name, interface_by_name, now_ms, platform, bind_to_device
+from tigr_net import NET_E_NODEV, NET_E_ACCESS, NET_E_UNSUPPORTED, NET_E_TIMEOUT, OPT_HDRINCL, OPT_TTL, OPT_MCAST_LOOP, OPT_MARK, OPT_RECVERR
+from tigr_net._buf import zeros, put_u16_be, get_u16_be
+
+def checksum(b: list[u8], n: int) -> int:
+    """RFC 1071 Internet checksum of b[0:n]."""
+    sum: int = 0
+    i: int = 0
+    while i + 1 < n:
+        sum += (int(b[i]) << 8) | int(b[i + 1])
+        i += 2
+    if i < n:
+        sum += int(b[i]) << 8
+    while (sum >> 16) != 0:
+        sum = (sum & 65535) + (sum >> 16)
+    return (~sum) & 65535
+
+def echo4(ident: int, seq: int) -> list[u8]:
+    p: list[u8] = zeros(16)
+    p[0] = u8(8)
+    put_u16_be(p, 4, ident)
+    put_u16_be(p, 6, seq)
+    p[8] = u8(65)
+    p[15] = u8(90)
+    put_u16_be(p, 2, checksum(p, 16))
+    return p
+
+def wait_echo_reply(pc: PacketConn, raw4: bool, ident: int, seq: int, ms: int) -> int:
+    """Read until an ICMPv4 echo reply with (ident, seq) arrives: its TTL (raw) or 0, or -code."""
+    dl: int = now_ms() + ms
+    buf: list[u8] = zeros(2048)
+    while now_ms() < dl:
+        pc.set_read_deadline(dl - now_ms())
+        n: int = pc.recv_from(buf, 0, 2048)
+        if n < 0:
+            return n
+        off: int = 0
+        ttl: int = 0
+        if raw4:
+            off = (int(buf[0]) & 15) * 4
+            ttl = int(buf[8])
+        if n - off >= 8 and int(buf[off]) == 0 and get_u16_be(buf, off + 4) == ident and get_u16_be(buf, off + 6) == seq:
+            return ttl + 1000
+    return -NET_E_TIMEOUT
+
+print("platform " + platform())
+
+# ------------------------------------------------ raw ICMPv4 echo to loopback ---
+raw: PacketConn = listen_ip("ip4:icmp", "")
+check_eq(raw.err, 0, "raw ip4:icmp socket " + err_name(raw.err))
+req: list[u8] = echo4(0x4e54, 7)
+lo: SockAddr = SockAddr(parse_ip("127.0.0.1"), 0)
+check_eq(raw.send_to(req, 0, 16, lo), 16, "raw echo request sent")
+r: int = wait_echo_reply(raw, True, 0x4e54, 7, 2000)
+check(r >= 1000, "raw echo reply received " + err_name(r))
+check_eq(r - 1000, 64, "reply TTL on loopback is 64")
+# a corrupted checksum is dropped by the kernel: no reply for seq 8
+bad: list[u8] = echo4(0x4e54, 8)
+bad[2] = u8(int(bad[2]) ^ 255)
+raw.send_to(bad, 0, 16, lo)
+check_eq(wait_echo_reply(raw, True, 0x4e54, 8, 300), -NET_E_TIMEOUT, "bad checksum gets no reply")
+# TTL 1 to the loopback still arrives (no forwarding)
+check_eq(raw.set_ttl(1), 0, "set_ttl on a raw socket")
+check_eq(raw.get_opt(OPT_TTL), 1, "ttl reads back")
+req9: list[u8] = echo4(0x4e54, 9)
+raw.send_to(req9, 0, 16, lo)
+check(wait_echo_reply(raw, True, 0x4e54, 9, 2000) >= 1000, "ttl 1 reaches loopback")
+raw.close()
+
+# ----------------------------------------- unprivileged ICMP datagram socket ---
+dg: PacketConn = listen_icmp_dgram(4, "", SockOpts())
+check_eq(dg.err, 0, "icmp datagram socket " + err_name(dg.err))
+req10: list[u8] = echo4(0, 10)
+check_eq(dg.send_to(req10, 0, 16, lo), 16, "datagram echo sent (first request)")
+# the kernel rewrites the identifier, so any echo reply is ours
+dg2: PacketConn = dg
+dg2.send_to(req10, 0, 16, lo)
+buf: list[u8] = zeros(256)
+dg2.set_read_deadline(2000)
+n: int = dg2.recv_from(buf, 0, 256)
+check(n >= 8, "datagram socket receives the reply " + err_name(n))
+check_eq(int(buf[0]), 0, "it is an echo reply")
+check_eq(get_u16_be(buf, 6), 10, "sequence number is preserved")
+check(dg2.from_addr.ip.text() == "127.0.0.1", "reply comes from 127.0.0.1")
+dg2.close()
+
+# ------------------------------------------------------- ICMPv6 over ::1 ---
+raw6: PacketConn = listen_ip("ip6:ipv6-icmp", "")
+check_eq(raw6.err, 0, "raw ip6:ipv6-icmp socket " + err_name(raw6.err))
+e6: list[u8] = zeros(16)
+e6[0] = u8(128)
+put_u16_be(e6, 4, 0x4e54)
+put_u16_be(e6, 6, 3)
+check_eq(raw6.send_to(e6, 0, 16, SockAddr(parse_ip("::1"), 0)), 16, "icmpv6 echo request sent (kernel fills the checksum)")
+raw6.set_read_deadline(2000)
+seen6: bool = False
+k: int = 0
+while k < 8 and not seen6:
+    n6: int = raw6.recv_from(buf, 0, 256)
+    if n6 < 0:
+        break
+    if n6 >= 8 and int(buf[0]) == 129 and get_u16_be(buf, 4) == 0x4e54 and get_u16_be(buf, 6) == 3:
+        seen6 = True
+    k += 1
+check(seen6, "icmpv6 echo reply received")
+raw6.close()
+
+# ----------------------------------------------------------- bind to device ---
+u1: PacketConn = listen_packet("127.0.0.1:0")
+check_eq(u1.bind_device("lo"), 0, "bind_device lo")
+check_eq(u1.bind_device("tn-nonexistent"), -NET_E_NODEV, "unknown device is NODEV")
+u1.close()
+o: SockOpts = SockOpts()
+o.device = "lo"
+u2: PacketConn = listen_packet_opts("127.0.0.1:0", o)
+check_eq(u2.err, 0, "listen_packet_opts with device lo")
+u3: PacketConn = listen_packet("127.0.0.1:0")
+msg: list[u8] = zeros(5)
+check_eq(u3.send_to(msg, 0, 5, u2.local_addr()), 5, "send to the lo-bound socket")
+u2.set_read_deadline(1000)
+check_eq(u2.recv_from(msg, 0, 5), 5, "lo-bound socket receives over lo")
+u2.close()
+# a socket bound to veth-a does not reach a loopback destination
+vb: PacketConn = listen_packet("127.0.0.1:0")
+vdest: SockAddr = vb.local_addr()
+va: PacketConn = listen_packet("0.0.0.0:0")
+check_eq(va.bind_device("veth-a"), 0, "bind_device veth-a")
+sent: int = va.send_to(msg, 0, 5, vdest)
+vb.set_read_deadline(300)
+rv: int = vb.recv_from(msg, 0, 5)
+check(sent < 0 or rv < 0, "a veth-a bound socket cannot reach 127.0.0.1: send " + err_name(sent) + " recv " + err_name(rv))
+va.close()
+vb.close()
+u3.close()
+# SO_MARK as root
+m: PacketConn = listen_packet("127.0.0.1:0")
+check_eq(m.set_opt(OPT_MARK, 4242), 0, "SO_MARK")
+check_eq(m.get_opt(OPT_MARK), 4242, "mark reads back")
+m.close()
+
+# ---------------------------------------------------------------- multicast ---
+loif: int = interface_by_name("lo").index
+grp: IpAddr = parse_ip("239.77.1.2")
+rx: PacketConn = listen_packet("0.0.0.0:0")
+port: int = rx.local_addr().port
+check_eq(rx.join_group(grp, loif), 0, "join 239.77.1.2 on lo")
+tx: PacketConn = listen_packet("127.0.0.1:0")
+check_eq(tx.set_multicast_interface(loif), 0, "set_multicast_interface lo")
+check_eq(tx.set_multicast_loop(True), 0, "multicast loop on")
+check_eq(tx.set_multicast_ttl(1), 0, "multicast ttl 1")
+mm: list[u8] = zeros(7)
+mm[0] = u8(77)
+check_eq(tx.send_to(mm, 0, 7, SockAddr(grp, port)), 7, "multicast datagram sent")
+rx.set_read_deadline(1500)
+rb: list[u8] = zeros(16)
+check_eq(rx.recv_from(rb, 0, 16), 7, "group member receives it")
+check_eq(int(rb[0]), 77, "payload intact")
+check_eq(rx.leave_group(grp, loif), 0, "leave the group")
+check_eq(tx.send_to(mm, 0, 7, SockAddr(grp, port)), 7, "send after leave")
+rx.set_read_deadline(300)
+check_eq(rx.recv_from(rb, 0, 16), -NET_E_TIMEOUT, "no datagram after leaving")
+check(rx.leave_group(grp, loif) < 0, "leaving twice fails")
+rx.close()
+tx.close()
+# IPv6 multicast over the veth interface (lo has no multicast route for IPv6)
+vif: int = interface_by_name("veth-a").index
+g6: IpAddr = parse_ip("ff02::7701")
+r6: PacketConn = listen_packet("[::]:0")
+check_eq(r6.join_group(g6, vif), 0, "join ff02::7701 on veth-a")
+t6: PacketConn = listen_packet("[::]:0")
+check_eq(t6.set_multicast_interface(vif), 0, "ipv6 multicast interface")
+check_eq(t6.set_multicast_loop(True), 0, "ipv6 multicast loop")
+dst6: SockAddr = SockAddr(g6.with_zone(str(vif)), r6.local_addr().port)
+sent6: int = t6.send_to(mm, 0, 7, dst6)
+r6.set_read_deadline(1500)
+got6: int = r6.recv_from(rb, 0, 16)
+check(sent6 == 7 and got6 == 7, "ipv6 multicast delivered: send " + err_name(sent6) + " recv " + err_name(got6))
+r6.close()
+t6.close()
+
+# ---------------------------------------------- listing sees the veth pair ---
+va2: Iface = interface_by_name("veth-a")
+check(va2.index > 0, "veth-a is listed")
+check_str(va2.hw_text(), "02:00:00:00:77:01", "veth-a hardware address")
+check_eq(va2.mtu, 1400, "veth-a mtu")
+check(va2.is_up() and va2.is_multicast() and va2.is_broadcast(), "veth-a flags " + va2.flags_text())
+check_str(va2.addrs[0].text(), "10.77.0.1/24", "veth-a address")
+
+finish("test_privileged")
