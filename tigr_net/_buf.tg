@@ -1,0 +1,37 @@
+# tigr_net/_buf.tg - byte helpers written in the subset every native back end accepts
+# (no bytearray(n), no resize, no read_u16_be on the Linux back end).
+
+def zeros(n: int) -> list[u8]:
+    """n zero bytes."""
+    out: list[u8] = []
+    i: int = 0
+    while i < n:
+        out.append(u8(0))
+        i += 1
+    return out
+
+def put_u16_be(b: list[u8], off: int, v: int) -> None:
+    b[off] = u8((v >> 8) & 255)
+    b[off + 1] = u8(v & 255)
+
+def put_u16_le(b: list[u8], off: int, v: int) -> None:
+    b[off] = u8(v & 255)
+    b[off + 1] = u8((v >> 8) & 255)
+
+def put_u32_le(b: list[u8], off: int, v: int) -> None:
+    b[off] = u8(v & 255)
+    b[off + 1] = u8((v >> 8) & 255)
+    b[off + 2] = u8((v >> 16) & 255)
+    b[off + 3] = u8((v >> 24) & 255)
+
+def get_u16_be(b: list[u8], off: int) -> int:
+    return (int(b[off]) << 8) | int(b[off + 1])
+
+def get_u16_le(b: list[u8], off: int) -> int:
+    return int(b[off]) | (int(b[off + 1]) << 8)
+
+def get_u32_le(b: list[u8], off: int) -> int:
+    return int(b[off]) | (int(b[off + 1]) << 8) | (int(b[off + 2]) << 16) | (int(b[off + 3]) << 24)
+
+def get_u32_be(b: list[u8], off: int) -> int:
+    return (int(b[off]) << 24) | (int(b[off + 1]) << 16) | (int(b[off + 2]) << 8) | int(b[off + 3])

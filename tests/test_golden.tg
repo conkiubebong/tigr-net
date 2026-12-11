@@ -1,0 +1,114 @@
+﻿# Known-answer test of tigr_net.addr against tests/vectors/golden.tsv, produced by Go's net/netip
+# and net (tests/golden/gen.go). Run from the repository root:  daomai run tests/test_golden.tg
+import fs
+from testkit import check, check_str, finish
+from tigr_net.addr import IpAddr, IpParse, Prefix, PrefixParse, SockAddrParse, HostPort, parse_ip_ex, parse_ip, parse_prefix_ex, parse_prefix, parse_sockaddr_ex, split_host_port, join_host_port, ip_text, prefix_from
+
+def unsp(s: str) -> str:
+    out: str = ""
+    i: int = 0
+    while i < len(s):
+        if s[i] == "<" and i + 4 <= len(s) and s[i:i + 4] == "<SP>":
+            out = out + " "
+            i += 4
+        else:
+            out = out + s[i]
+            i += 1
+    return out
+
+def flag(s: str, i: int) -> bool:
+    return s[i] == "1"
+
+def test_ip(f: list[str]) -> None:
+    inp: str = unsp(f[1])
+    r: IpParse = parse_ip_ex(inp)
+    check_str(r.err, f[2], "ip err " + f[1])
+    if f[2] != "":
+        check(not r.ip.is_valid(), "ip invalid " + f[1])
+        return
+    a: IpAddr = r.ip
+    n: str = "ip " + f[1]
+    check_str(a.text(), f[3], n + " text")
+    check_str(a.text_expanded(), f[4], n + " expanded")
+    fl: str = f[5]
+    check(a.is_v4() == flag(fl, 0), n + " is4")
+    check(a.is_v6() == flag(fl, 1), n + " is6")
+    check(a.is_4in6() == flag(fl, 2), n + " is4in6")
+    check(a.is_loopback() == flag(fl, 3), n + " loopback")
+    check(a.is_private() == flag(fl, 4), n + " private")
+    check(a.is_link_local_unicast() == flag(fl, 5), n + " ll")
+    check(a.is_link_local_multicast() == flag(fl, 6), n + " llmc")
+    check(a.is_interface_local_multicast() == flag(fl, 7), n + " ilmc")
+    check(a.is_multicast() == flag(fl, 8), n + " mc")
+    check(a.is_unspecified() == flag(fl, 9), n + " unspec")
+    check(a.is_global_unicast() == flag(fl, 10), n + " global")
+    check_str(a.unmap().text(), f[6], n + " unmap")
+    check_str(a.zone, f[7], n + " zone")
+    nx: IpAddr = a.next()
+    pv: IpAddr = a.prev()
+    check_str(nx.text(), f[8], n + " next")
+    check_str(pv.text(), f[9], n + " prev")
+    check(a.bit_len() == int(f[10]), n + " bitlen")
+    # text round trip
+    back: IpAddr = parse_ip(a.text())
+    check(back.equals(a), n + " round trip")
+
+def test_pfx(f: list[str]) -> None:
+    r: PrefixParse = parse_prefix_ex(unsp(f[1]))
+    check_str(r.err, f[2], "pfx err " + f[1])
+    if f[2] != "":
+        check(not r.prefix.is_valid(), "pfx invalid " + f[1])
+        return
+    p: Prefix = r.prefix
+    check_str(p.text(), f[3], "pfx text " + f[1])
+    check_str(p.masked().text(), f[4], "pfx masked " + f[1])
+    check(p.bits == int(f[5]), "pfx bits " + f[1])
+    check(p.is_single_ip() == (f[6] == "1"), "pfx single " + f[1])
+
+def test_ap(f: list[str]) -> None:
+    r: SockAddrParse = parse_sockaddr_ex(unsp(f[1]))
+    if f[2] != "":
+        check(r.err != "", "ap should fail " + f[1])
+        check(not r.addr.is_valid(), "ap invalid " + f[1])
+        return
+    check_str(r.err, "", "ap ok " + f[1])
+    check_str(r.addr.text(), f[3], "ap text " + f[1])
+
+def test_hp(f: list[str]) -> None:
+    r: HostPort = split_host_port(f[1])
+    check_str(r.err, f[4], "hp err " + f[1])
+    if f[4] == "":
+        check_str(r.host, f[2], "hp host " + f[1])
+        check_str(r.port, f[3], "hp port " + f[1])
+
+text: str = fs.read_text("tests/vectors/golden.tsv")
+lines: list[str] = text.split("\n")
+rows: int = 0
+for line in lines:
+    if len(line) == 0:
+        continue
+    f: list[str] = line.split("\t")
+    k: str = f[0]
+    rows += 1
+    if k == "ip":
+        test_ip(f)
+    elif k == "pfx":
+        test_pfx(f)
+    elif k == "ap":
+        test_ap(f)
+    elif k == "hp":
+        test_hp(f)
+    elif k == "join":
+        check_str(join_host_port(f[1], f[2]), f[3], "join " + f[1])
+    elif k == "cont":
+        p2: Prefix = parse_prefix(f[1])
+        a2: IpAddr = parse_ip(f[2])
+        check(p2.contains(a2) == (f[3] == "1"), "contains " + f[1] + " " + f[2])
+    elif k == "ovl":
+        check(parse_prefix(f[1]).overlaps(parse_prefix(f[2])) == (f[3] == "1"), "overlaps " + f[1] + " " + f[2])
+    elif k == "cmp":
+        check(parse_ip(f[1]).compare(parse_ip(f[2])) == int(f[3]), "cmp " + f[1] + " " + f[2])
+    elif k == "pcmp":
+        check(parse_prefix(f[1]).compare(parse_prefix(f[2])) == int(f[3]), "pcmp " + f[1] + " " + f[2])
+print("rows " + str(rows))
+finish("test_golden")

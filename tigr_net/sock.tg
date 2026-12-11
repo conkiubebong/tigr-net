@@ -1,0 +1,776 @@
+# tigr_net/sock.tg - TCP and UDP sockets, Conn, Listener, PacketConn, Poller, dial/listen/resolve.
+#
+# Portable logic over the system layer `tigr_net_sys` (Winsock or glibc, see tigr_net_sys.tg).
+# Single threaded: every socket is non-blocking; a blocking-looking call (read, write, accept,
+# dial) polls until its deadline. Results are ints: >= 0 success, < 0 the error -NET_E_*.
+# Constructors (dial, listen, ...) return the object with `err` set (0 = ok).
+#
+# Written in the subset every native back end accepts: no module `global`, no virtual calls.
+
+from tigr_net_sys import SYS_AF_INET, SYS_AF_INET6, SYS_SA_V4, SYS_SA_V6, SYS_SA_MAX, SYS_STREAM, SYS_DGRAM, SYS_EV_READ, SYS_EV_WRITE, SYS_EV_ERROR, SYS_EV_HUP, SYS_OPT_NODELAY, SYS_OPT_REUSEADDR, SYS_OPT_KEEPALIVE, SYS_OPT_BROADCAST, SYS_OPT_V6ONLY, SYS_OPT_RCVBUF, SYS_OPT_SNDBUF, SYS_SHUT_WR, SYS_NAME
+from tigr_net_sys import sys_init, sys_now_ms, sys_socket, sys_close, sys_connect, sys_connect_wait, sys_bind, sys_listen, sys_accept, sys_send, sys_recv, sys_sendto, sys_recvfrom, sys_local, sys_peer, sys_set_opt, sys_get_opt, sys_shutdown, sys_poll, sys_wait, sys_resolve, sys_os_error
+from tigr_net.errors import NET_E_WOULDBLOCK, NET_E_TIMEOUT, NET_E_EOF, NET_E_CLOSED, NET_E_INVAL, NET_E_BADADDR, NET_E_NOHOST, NET_E_INTR, NET_E_UNSUPPORTED, NET_E_ADDRNOTAVAIL
+from tigr_net._buf import zeros, put_u16_be, put_u16_le, put_u32_le, get_u16_be, get_u16_le, get_u32_le
+from tigr_net.addr import IpAddr, SockAddr, HostPort, ip_invalid, ip_from_octets, ip_unspecified_v4, ip_unspecified_v6, parse_ip, parse_port, split_host_port, sockaddr_invalid
+
+READABLE: int = 1               # Poller interest / SYS_EV_READ
+WRITABLE: int = 2
+EV_READ: int = SYS_EV_READ
+EV_WRITE: int = SYS_EV_WRITE
+EV_ERROR: int = SYS_EV_ERROR
+EV_HUP: int = SYS_EV_HUP
+
+def os_error() -> int:
+    """The raw operating system error number of the last failed call (errno / WSA number)."""
+    return sys_os_error()
+
+def platform() -> str:
+    """"windows" or "linux": the system layer in use."""
+    return SYS_NAME
+
+def now_ms() -> int:
+    """Monotonic milliseconds; only differences are meaningful."""
+    return sys_now_ms()
+
+def deadline_after(timeout_ms: int) -> int:
+    """Absolute deadline `timeout_ms` from now on the now_ms() clock; -1 (none) when negative."""
+    if timeout_ms < 0:
+        return -1
+    return sys_now_ms() + timeout_ms
+
+def remaining_ms(deadline_ms: int) -> int:
+    """Milliseconds left until a deadline (0 when passed, -1 for none)."""
+    if deadline_ms < 0:
+        return -1
+    left: int = deadline_ms - sys_now_ms()
+    if left < 0:
+        return 0
+    return left
+
+# ------------------------------------------------------------ sockaddr bytes ---
+
+def sa_encode(a: SockAddr) -> list[u8]:
+    """The system sockaddr of a socket address: 16 bytes (IPv4) or 28 bytes (IPv6; a numeric
+    zone becomes the scope id, a zone name is not resolved). Empty for an invalid address."""
+    if a.ip.fam == 4:
+        sa: list[u8] = zeros(SYS_SA_V4)
+        put_u16_le(sa, 0, SYS_AF_INET)
+        put_u16_be(sa, 2, a.port)
+        i: int = 0
+        while i < 4:
+            sa[4 + i] = u8(a.ip.b[i])
+            i += 1
+        return sa
+    if a.ip.fam == 6:
+        sb: list[u8] = zeros(SYS_SA_V6)
+        put_u16_le(sb, 0, SYS_AF_INET6)
+        put_u16_be(sb, 2, a.port)
+        j: int = 0
+        while j < 16:
+            sb[8 + j] = u8(a.ip.b[j])
+            j += 1
+        z: int = 0
+        k: int = 0
+        while k < len(a.ip.zone):
+            c: int = ord(a.ip.zone[k])
+            if c < 48 or c > 57:
+                z = 0
+                break
+            z = z * 10 + c - 48
+            k += 1
+        put_u32_le(sb, 24, z)
+        return sb
+    return zeros(0)
+
+def sa_decode(sa: list[u8]) -> SockAddr:
+    """The socket address in a system sockaddr, or the invalid address."""
+    if len(sa) < SYS_SA_V4:
+        return sockaddr_invalid()
+    fam: int = get_u16_le(sa, 0)
+    port: int = get_u16_be(sa, 2)
+    if fam == SYS_AF_INET:
+        return SockAddr(ip_from_octets([int(sa[4]), int(sa[5]), int(sa[6]), int(sa[7])]), port)
+    if fam == SYS_AF_INET6 and len(sa) >= SYS_SA_V6:
+        o: list[int] = []
+        i: int = 0
+        while i < 16:
+            o.append(int(sa[8 + i]))
+            i += 1
+        ip: IpAddr = ip_from_octets(o)
+        scope: int = get_u32_le(sa, 24)
+        if scope != 0:
+            ip = ip.with_zone(str(scope))
+        return SockAddr(ip, port)
+    return sockaddr_invalid()
+
+# ----------------------------------------------------------------- resolving ---
+
+class Resolved:
+    """Result of resolve(): the addresses (empty when `err` < 0)."""
+    ips: list[IpAddr]
+    err: int
+
+    def __init__(self, ips: list[IpAddr], err: int) -> None:
+        self.ips = ips
+        self.err = err
+
+def resolve(host: str) -> Resolved:
+    """Addresses of a host name or literal. A literal IP is returned as is without asking the
+    system. Blocking (the system resolver); use the DNS module for non-blocking lookups."""
+    lit: IpAddr = parse_ip(host)
+    if lit.is_valid():
+        return Resolved([lit], 0)
+    if len(host) == 0:
+        return Resolved([], -NET_E_NOHOST)
+    rec: list[int] = sys_resolve(host, 0)
+    if rec[0] < 0:
+        return Resolved([], rec[0])
+    out: list[IpAddr] = []
+    n: int = rec[0]
+    i: int = 0
+    while i < n:
+        base: int = 1 + i * 18
+        o: list[int] = []
+        cnt: int = 4
+        if rec[base] == 6:
+            cnt = 16
+        j: int = 0
+        while j < cnt:
+            o.append(rec[base + 1 + j])
+            j += 1
+        ip: IpAddr = ip_from_octets(o)
+        if rec[base] == 6 and rec[base + 17] != 0:
+            ip = ip.with_zone(str(rec[base + 17]))
+        out.append(ip)
+        i += 1
+    if len(out) == 0:
+        return Resolved([], -NET_E_NOHOST)
+    return Resolved(out, 0)
+
+# -------------------------------------------------------------------- waiting ---
+
+def _wait(fd: int, events: int, deadline: int) -> int:
+    """Wait until fd is ready for `events` or the deadline passes: 0 ready, -code otherwise."""
+    while True:
+        left: int = remaining_ms(deadline)
+        w: int = sys_wait(fd, events, left)
+        if w < 0:
+            if w == -NET_E_INTR:
+                continue
+            return w
+        if w == 0:
+            if deadline >= 0 and remaining_ms(deadline) == 0:
+                return -NET_E_TIMEOUT
+            continue
+        return 0
+    return -NET_E_INVAL
+
+def _range_ok(buf: list[u8], off: int, n: int) -> bool:
+    return off >= 0 and n >= 0 and off <= len(buf) and n <= len(buf) - off
+
+# ----------------------------------------------------------------------- Conn ---
+
+class Conn:
+    """A connected TCP stream. `err` is 0 for a usable Conn; a Conn returned by a failed
+    dial() / accept() has err < 0 and fd -1. Reads and writes honour the deadlines set with
+    set_deadline / set_read_deadline / set_write_deadline (absolute, fixed when set)."""
+    fd: int
+    err: int
+    closed: bool
+    rdl: int
+    wdl: int
+    count: int
+
+    def __init__(self, fd: int, err: int) -> None:
+        self.fd = fd
+        self.err = err
+        self.closed = fd < 0
+        self.rdl = -1
+        self.wdl = -1
+        self.count = 0
+
+    def set_deadline(self, timeout_ms: int) -> None:
+        """Deadline for reads and writes, `timeout_ms` from now; negative clears it."""
+        self.rdl = deadline_after(timeout_ms)
+        self.wdl = self.rdl
+
+    def set_read_deadline(self, timeout_ms: int) -> None:
+        self.rdl = deadline_after(timeout_ms)
+
+    def set_write_deadline(self, timeout_ms: int) -> None:
+        self.wdl = deadline_after(timeout_ms)
+
+    def read(self, buf: list[u8], off: int, n: int) -> int:
+        """Read at least one byte into buf[off:off+n], waiting for the read deadline.
+        Bytes read (> 0), 0 when the peer closed its side, or -code (-NET_E_TIMEOUT ...)."""
+        if self.closed:
+            return -NET_E_CLOSED
+        if not _range_ok(buf, off, n):
+            return -NET_E_INVAL
+        if n == 0:
+            return 0
+        while True:
+            r: int = sys_recv(self.fd, buf, off, n)
+            if r >= 0:
+                return r
+            if r != -NET_E_WOULDBLOCK and r != -NET_E_INTR:
+                return r
+            if r == -NET_E_WOULDBLOCK:
+                w: int = _wait(self.fd, SYS_EV_READ, self.rdl)
+                if w < 0:
+                    return w
+        return -NET_E_INVAL
+
+    def try_read(self, buf: list[u8], off: int, n: int) -> int:
+        """One non-blocking read: bytes (> 0), 0 at end of stream, -NET_E_WOULDBLOCK when
+        nothing is there, or -code. For use with a Poller."""
+        if self.closed:
+            return -NET_E_CLOSED
+        if not _range_ok(buf, off, n):
+            return -NET_E_INVAL
+        if n == 0:
+            return 0
+        return sys_recv(self.fd, buf, off, n)
+
+    def read_full(self, buf: list[u8], off: int, n: int) -> int:
+        """Read exactly n bytes: n, -NET_E_EOF if the peer closed first, or -code. `count`
+        holds the bytes that arrived."""
+        self.count = 0
+        if not _range_ok(buf, off, n):
+            return -NET_E_INVAL
+        while self.count < n:
+            r: int = self.read(buf, off + self.count, n - self.count)
+            if r < 0:
+                return r
+            if r == 0:
+                return -NET_E_EOF
+            self.count += r
+        return n
+
+    def write(self, buf: list[u8], off: int, n: int) -> int:
+        """Write all of buf[off:off+n] before the write deadline: n or -code. `count` holds
+        the bytes sent, also after a failure."""
+        self.count = 0
+        if self.closed:
+            return -NET_E_CLOSED
+        if not _range_ok(buf, off, n):
+            return -NET_E_INVAL
+        while self.count < n:
+            r: int = sys_send(self.fd, buf, off + self.count, n - self.count)
+            if r >= 0:
+                self.count += r
+            elif r == -NET_E_WOULDBLOCK:
+                w: int = _wait(self.fd, SYS_EV_WRITE, self.wdl)
+                if w < 0:
+                    return w
+            elif r != -NET_E_INTR:
+                return r
+        return n
+
+    def try_write(self, buf: list[u8], off: int, n: int) -> int:
+        """One non-blocking send: bytes taken (may be fewer than n, 0 when n is 0),
+        -NET_E_WOULDBLOCK when the send buffer is full, or -code."""
+        if self.closed:
+            return -NET_E_CLOSED
+        if not _range_ok(buf, off, n):
+            return -NET_E_INVAL
+        return sys_send(self.fd, buf, off, n)
+
+    def write_text(self, text: str) -> int:
+        """write() of the UTF-8 bytes of `text`."""
+        z: list[u8] = text.encode_utf8z()
+        return self.write(z, 0, len(z) - 1)
+
+    def wait_readable(self, timeout_ms: int) -> int:
+        """1 when a read would not block (data, end of stream or an error), 0 on timeout, -code."""
+        if self.closed:
+            return -NET_E_CLOSED
+        w: int = sys_wait(self.fd, SYS_EV_READ, timeout_ms)
+        if w < 0:
+            return w
+        if w == 0:
+            return 0
+        return 1
+
+    def shutdown_write(self) -> int:
+        """Send FIN: the peer's read returns 0 once it has drained the data."""
+        if self.closed:
+            return -NET_E_CLOSED
+        return sys_shutdown(self.fd, SYS_SHUT_WR)
+
+    def set_nodelay(self, on: bool) -> int:
+        if self.closed:
+            return -NET_E_CLOSED
+        v: int = 0
+        if on:
+            v = 1
+        return sys_set_opt(self.fd, SYS_OPT_NODELAY, v)
+
+    def set_keepalive(self, on: bool) -> int:
+        if self.closed:
+            return -NET_E_CLOSED
+        v: int = 0
+        if on:
+            v = 1
+        return sys_set_opt(self.fd, SYS_OPT_KEEPALIVE, v)
+
+    def local_addr(self) -> SockAddr:
+        sa: list[u8] = zeros(SYS_SA_MAX)
+        if self.closed or sys_local(self.fd, sa) < 0:
+            return sockaddr_invalid()
+        return sa_decode(sa)
+
+    def remote_addr(self) -> SockAddr:
+        sa: list[u8] = zeros(SYS_SA_MAX)
+        if self.closed or sys_peer(self.fd, sa) < 0:
+            return sockaddr_invalid()
+        return sa_decode(sa)
+
+    def close(self) -> int:
+        """Close the socket. Closing twice returns -NET_E_CLOSED."""
+        if self.closed:
+            return -NET_E_CLOSED
+        self.closed = True
+        r: int = sys_close(self.fd)
+        self.fd = -1
+        return r
+
+# ------------------------------------------------------------------- Listener ---
+
+class Listener:
+    """A listening TCP socket. `err` < 0 when listen() failed."""
+    fd: int
+    err: int
+    closed: bool
+    dl: int
+
+    def __init__(self, fd: int, err: int) -> None:
+        self.fd = fd
+        self.err = err
+        self.closed = fd < 0
+        self.dl = -1
+
+    def set_deadline(self, timeout_ms: int) -> None:
+        self.dl = deadline_after(timeout_ms)
+
+    def addr(self) -> SockAddr:
+        sa: list[u8] = zeros(SYS_SA_MAX)
+        if self.closed or sys_local(self.fd, sa) < 0:
+            return sockaddr_invalid()
+        return sa_decode(sa)
+
+    def try_accept(self) -> Conn:
+        """One non-blocking accept: a Conn, or a Conn with err = -NET_E_WOULDBLOCK / -code."""
+        if self.closed:
+            return Conn(-1, -NET_E_CLOSED)
+        sa: list[u8] = zeros(SYS_SA_MAX)
+        r: int = sys_accept(self.fd, sa)
+        if r < 0:
+            return Conn(-1, r)
+        c: Conn = Conn(r, 0)
+        sys_set_opt(r, SYS_OPT_NODELAY, 1)
+        return c
+
+    def accept(self) -> Conn:
+        """Wait for a connection until the listener deadline."""
+        while True:
+            c: Conn = self.try_accept()
+            if c.err == 0:
+                return c
+            if c.err != -NET_E_WOULDBLOCK and c.err != -NET_E_INTR:
+                return c
+            if c.err == -NET_E_WOULDBLOCK:
+                w: int = _wait(self.fd, SYS_EV_READ, self.dl)
+                if w < 0:
+                    return Conn(-1, w)
+        return Conn(-1, -NET_E_INVAL)
+
+    def close(self) -> int:
+        if self.closed:
+            return -NET_E_CLOSED
+        self.closed = True
+        r: int = sys_close(self.fd)
+        self.fd = -1
+        return r
+
+# ----------------------------------------------------------------- PacketConn ---
+
+class PacketConn:
+    """A UDP socket. `from_addr` is the sender of the last recv_from. `err` < 0 on failure."""
+    fd: int
+    err: int
+    closed: bool
+    rdl: int
+    wdl: int
+    from_addr: SockAddr
+    connected: bool
+
+    def __init__(self, fd: int, err: int) -> None:
+        self.fd = fd
+        self.err = err
+        self.closed = fd < 0
+        self.rdl = -1
+        self.wdl = -1
+        self.from_addr = sockaddr_invalid()
+        self.connected = False
+
+    def set_deadline(self, timeout_ms: int) -> None:
+        self.rdl = deadline_after(timeout_ms)
+        self.wdl = self.rdl
+
+    def set_read_deadline(self, timeout_ms: int) -> None:
+        self.rdl = deadline_after(timeout_ms)
+
+    def set_write_deadline(self, timeout_ms: int) -> None:
+        self.wdl = deadline_after(timeout_ms)
+
+    def local_addr(self) -> SockAddr:
+        sa: list[u8] = zeros(SYS_SA_MAX)
+        if self.closed or sys_local(self.fd, sa) < 0:
+            return sockaddr_invalid()
+        return sa_decode(sa)
+
+    def try_recv_from(self, buf: list[u8], off: int, n: int) -> int:
+        """One non-blocking receive of a datagram (a longer one is cut to n bytes): its length
+        (0 is a valid empty datagram), -NET_E_WOULDBLOCK, or -code. Sets `from_addr`."""
+        if self.closed:
+            return -NET_E_CLOSED
+        if not _range_ok(buf, off, n):
+            return -NET_E_INVAL
+        sa: list[u8] = zeros(SYS_SA_MAX)
+        r: int = sys_recvfrom(self.fd, buf, off, n, sa)
+        if r >= 0:
+            self.from_addr = sa_decode(sa)
+        return r
+
+    def recv_from(self, buf: list[u8], off: int, n: int) -> int:
+        """Wait for a datagram until the read deadline; see try_recv_from."""
+        while True:
+            r: int = self.try_recv_from(buf, off, n)
+            if r >= 0:
+                return r
+            if r == -NET_E_WOULDBLOCK:
+                w: int = _wait(self.fd, SYS_EV_READ, self.rdl)
+                if w < 0:
+                    return w
+            elif r != -NET_E_INTR:
+                return r
+        return -NET_E_INVAL
+
+    def send_to(self, buf: list[u8], off: int, n: int, to: SockAddr) -> int:
+        """Send one datagram: n or -code (-NET_E_MSGSIZE when too large)."""
+        if self.closed:
+            return -NET_E_CLOSED
+        if not _range_ok(buf, off, n):
+            return -NET_E_INVAL
+        sa: list[u8] = sa_encode(to)
+        if len(sa) == 0:
+            return -NET_E_BADADDR
+        while True:
+            r: int = sys_sendto(self.fd, buf, off, n, sa)
+            if r >= 0:
+                return r
+            if r == -NET_E_WOULDBLOCK:
+                w: int = _wait(self.fd, SYS_EV_WRITE, self.wdl)
+                if w < 0:
+                    return w
+            elif r != -NET_E_INTR:
+                return r
+        return -NET_E_INVAL
+
+    def read(self, buf: list[u8], off: int, n: int) -> int:
+        """recv_from on a socket made by dial_udp (the peer is fixed)."""
+        return self.recv_from(buf, off, n)
+
+    def write(self, buf: list[u8], off: int, n: int) -> int:
+        """Send one datagram to the peer fixed by dial_udp."""
+        if self.closed:
+            return -NET_E_CLOSED
+        if not _range_ok(buf, off, n):
+            return -NET_E_INVAL
+        while True:
+            r: int = sys_send(self.fd, buf, off, n)
+            if r >= 0:
+                return r
+            if r == -NET_E_WOULDBLOCK:
+                w: int = _wait(self.fd, SYS_EV_WRITE, self.wdl)
+                if w < 0:
+                    return w
+            elif r != -NET_E_INTR:
+                return r
+        return -NET_E_INVAL
+
+    def set_broadcast(self, on: bool) -> int:
+        v: int = 0
+        if on:
+            v = 1
+        return sys_set_opt(self.fd, SYS_OPT_BROADCAST, v)
+
+    def close(self) -> int:
+        if self.closed:
+            return -NET_E_CLOSED
+        self.closed = True
+        r: int = sys_close(self.fd)
+        self.fd = -1
+        return r
+
+# ----------------------------------------------------------- dial and listen ---
+
+def _split(addr: str) -> HostPort:
+    """host and numeric port of "host:port" with the port checked: err set on failure."""
+    hp: HostPort = split_host_port(addr)
+    if hp.err != "":
+        return hp
+    if parse_port(hp.port) < 0:
+        return HostPort("", "", "invalid port")
+    return hp
+
+def dial_sockaddr(to: SockAddr, timeout_ms: int) -> Conn:
+    """Connect to a socket address within timeout_ms (< 0: no limit)."""
+    sa: list[u8] = sa_encode(to)
+    if len(sa) == 0:
+        return Conn(-1, -NET_E_BADADDR)
+    fam: int = 4
+    if to.ip.fam == 6:
+        fam = 6
+    fd: int = sys_socket(fam, SYS_STREAM)
+    if fd < 0:
+        return Conn(-1, fd)
+    r: int = sys_connect(fd, sa)
+    if r == 1:
+        r = sys_connect_wait(fd, timeout_ms)
+    if r < 0:
+        sys_close(fd)
+        return Conn(-1, r)
+    sys_set_opt(fd, SYS_OPT_NODELAY, 1)
+    return Conn(fd, 0)
+
+def dial(addr: str, timeout_ms: int) -> Conn:
+    """Connect to "host:port" ("1.2.3.4:80", "[::1]:80", "example.com:80"). A name is resolved
+    with the system resolver and every address is tried in turn, sharing timeout_ms (< 0: no
+    limit). Nagle's algorithm is off (like Go). On failure the Conn has err < 0."""
+    hp: HostPort = _split(addr)
+    if hp.err != "":
+        return Conn(-1, -NET_E_BADADDR)
+    port: int = parse_port(hp.port)
+    host: str = hp.host
+    if host == "":
+        host = "127.0.0.1"
+    rs: Resolved = resolve(host)
+    if rs.err < 0:
+        return Conn(-1, rs.err)
+    dl: int = deadline_after(timeout_ms)
+    last: int = -NET_E_NOHOST
+    i: int = 0
+    while i < len(rs.ips):
+        left: int = remaining_ms(dl)
+        per: int = left
+        if left > 0:
+            per = left // (len(rs.ips) - i)
+            if per < 1:
+                per = 1
+        c: Conn = dial_sockaddr(SockAddr(rs.ips[i], port), per)
+        if c.err == 0:
+            return c
+        last = c.err
+        if dl >= 0 and remaining_ms(dl) == 0:
+            return Conn(-1, -NET_E_TIMEOUT)
+        i += 1
+    return Conn(-1, last)
+
+def _bind_target(addr: str) -> SockAddr:
+    """The local address of "host:port"; an empty host means every interface (IPv6 wildcard,
+    dual stack). The invalid address when the text is wrong or the name does not resolve."""
+    hp: HostPort = _split(addr)
+    if hp.err != "":
+        return sockaddr_invalid()
+    port: int = parse_port(hp.port)
+    if hp.host == "":
+        return SockAddr(ip_unspecified_v6(), port)
+    rs: Resolved = resolve(hp.host)
+    if rs.err < 0 or len(rs.ips) == 0:
+        return sockaddr_invalid()
+    return SockAddr(rs.ips[0], port)
+
+def _open_bound(to: SockAddr, kind: int) -> int:
+    """A socket of the right family bound to `to`: fd or -code. A wildcard IPv6 address is made
+    dual stack."""
+    sa: list[u8] = sa_encode(to)
+    fam: int = 4
+    if to.ip.fam == 6:
+        fam = 6
+    fd: int = sys_socket(fam, kind)
+    if fd < 0:
+        return fd
+    if fam == 6 and to.ip.is_unspecified():
+        sys_set_opt(fd, SYS_OPT_V6ONLY, 0)
+    r: int = sys_bind(fd, sa, kind == SYS_STREAM)
+    if r < 0:
+        sys_close(fd)
+        return r
+    return fd
+
+def listen(addr: str, backlog: int) -> Listener:
+    """Listen on "host:port". Port 0 picks a free port (read it with addr()). An empty host
+    (":8080") listens on every interface, dual stack when the system has IPv6, else IPv4 only.
+    On Linux the port can be bound again right after a close (SO_REUSEADDR); on Windows that is
+    the default behaviour."""
+    to: SockAddr = _bind_target(addr)
+    if not to.is_valid():
+        return Listener(-1, -NET_E_BADADDR)
+    fd: int = _open_bound(to, SYS_STREAM)
+    if fd < 0 and to.ip.fam == 6 and to.ip.is_unspecified():
+        hp: HostPort = split_host_port(addr)
+        fd = _open_bound(SockAddr(ip_unspecified_v4(), parse_port(hp.port)), SYS_STREAM)
+    if fd < 0:
+        return Listener(-1, fd)
+    r: int = sys_listen(fd, backlog)
+    if r < 0:
+        sys_close(fd)
+        return Listener(-1, r)
+    return Listener(fd, 0)
+
+def listen_packet(addr: str) -> PacketConn:
+    """A UDP socket bound to "host:port" (port 0: a free port)."""
+    to: SockAddr = _bind_target(addr)
+    if not to.is_valid():
+        return PacketConn(-1, -NET_E_BADADDR)
+    fd: int = _open_bound(to, SYS_DGRAM)
+    if fd < 0 and to.ip.fam == 6 and to.ip.is_unspecified():
+        hp: HostPort = split_host_port(addr)
+        fd = _open_bound(SockAddr(ip_unspecified_v4(), parse_port(hp.port)), SYS_DGRAM)
+    if fd < 0:
+        return PacketConn(-1, fd)
+    return PacketConn(fd, 0)
+
+def dial_udp(addr: str) -> PacketConn:
+    """A UDP socket whose peer is fixed to "host:port" (use write / read)."""
+    hp: HostPort = _split(addr)
+    if hp.err != "":
+        return PacketConn(-1, -NET_E_BADADDR)
+    host: str = hp.host
+    if host == "":
+        host = "127.0.0.1"
+    rs: Resolved = resolve(host)
+    if rs.err < 0:
+        return PacketConn(-1, rs.err)
+    to: SockAddr = SockAddr(rs.ips[0], parse_port(hp.port))
+    sa: list[u8] = sa_encode(to)
+    fam: int = 4
+    if to.ip.fam == 6:
+        fam = 6
+    fd: int = sys_socket(fam, SYS_DGRAM)
+    if fd < 0:
+        return PacketConn(-1, fd)
+    r: int = sys_connect(fd, sa)
+    if r < 0:
+        sys_close(fd)
+        return PacketConn(-1, r)
+    pc: PacketConn = PacketConn(fd, 0)
+    pc.connected = True
+    return pc
+
+# --------------------------------------------------------------------- Poller ---
+
+class Poller:
+    """Level-triggered readiness over up to 255 sockets, in the spirit of mio.
+
+        p = Poller()
+        p.add(listener.fd, 1, READABLE)         # token 1
+        p.add(conn.fd, 2, READABLE | WRITABLE)
+        n = p.wait(100)                          # ready count, 0 on timeout, -code
+        i = 0
+        while i < n:
+            tok = p.token(i); ev = p.events(i)   # ev: EV_READ | EV_WRITE | EV_ERROR | EV_HUP
+            i += 1
+
+    A socket with EV_HUP or EV_ERROR and read interest also reports EV_READ, so a reader sees
+    the end of stream or the error from its read."""
+    fds: list[int]
+    toks: list[int]
+    want: list[int]
+    rt: list[int]
+    re: list[int]
+
+    def __init__(self) -> None:
+        self.fds = []
+        self.toks = []
+        self.want = []
+        self.rt = []
+        self.re = []
+
+    def count(self) -> int:
+        return len(self.fds)
+
+    def _index(self, fd: int) -> int:
+        i: int = 0
+        while i < len(self.fds):
+            if self.fds[i] == fd:
+                return i
+            i += 1
+        return -1
+
+    def add(self, fd: int, token: int, interest: int) -> int:
+        """Register fd with a token and interest (READABLE, WRITABLE or both): 0, or
+        -NET_E_INVAL when it is registered already or 255 sockets are registered."""
+        if fd < 0 or self._index(fd) >= 0 or len(self.fds) >= 255:
+            return -NET_E_INVAL
+        self.fds.append(fd)
+        self.toks.append(token)
+        self.want.append(interest)
+        return 0
+
+    def modify(self, fd: int, interest: int) -> int:
+        i: int = self._index(fd)
+        if i < 0:
+            return -NET_E_INVAL
+        self.want[i] = interest
+        return 0
+
+    def remove(self, fd: int) -> int:
+        i: int = self._index(fd)
+        if i < 0:
+            return -NET_E_INVAL
+        last: int = len(self.fds) - 1
+        self.fds[i] = self.fds[last]
+        self.toks[i] = self.toks[last]
+        self.want[i] = self.want[last]
+        self.fds.pop()
+        self.toks.pop()
+        self.want.pop()
+        return 0
+
+    def wait(self, timeout_ms: int) -> int:
+        """Wait for events (timeout_ms < 0: forever). The number of ready sockets, 0 on
+        timeout, or -code; read them with token(i) / events(i)."""
+        self.rt = []
+        self.re = []
+        n: int = len(self.fds)
+        rev: list[int] = []
+        i: int = 0
+        while i < n:
+            rev.append(0)
+            i += 1
+        r: int = sys_poll(self.fds, self.want, rev, n, timeout_ms)
+        if r <= 0:
+            return r
+        i = 0
+        while i < n:
+            e: int = rev[i]
+            if e != 0:
+                if (e & (SYS_EV_ERROR | SYS_EV_HUP)) != 0 and (self.want[i] & SYS_EV_READ) != 0:
+                    e = e | SYS_EV_READ
+                self.rt.append(self.toks[i])
+                self.re.append(e)
+            i += 1
+        return len(self.rt)
+
+    def token(self, i: int) -> int:
+        return self.rt[i]
+
+    def events(self, i: int) -> int:
+        return self.re[i]
+
+def wait_fd(fd: int, events: int, timeout_ms: int) -> int:
+    """Wait on one socket: EV_* bits, 0 on timeout, or -code."""
+    return sys_wait(fd, events, timeout_ms)

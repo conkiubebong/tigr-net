@@ -1,0 +1,89 @@
+# tigr_net/errors.tg - portable error codes. Every function of tigr_net that can fail returns an
+# int: a value >= 0 is success (a count, a descriptor), a value < 0 is an error and `-r` is one
+# of the NET_E_* codes below, the same on every operating system. A network failure never
+# raises or traps. The raw operating system code of the last failure is kept by
+# `os_error()` of tigr_net.sock for diagnosis.
+
+NET_E_WOULDBLOCK: int = 1       # nothing to do right now (non-blocking calls only)
+NET_E_TIMEOUT: int = 2          # the deadline passed
+NET_E_EOF: int = 3              # the peer closed before the requested bytes arrived
+NET_E_CLOSED: int = 4           # the Conn / Listener was already closed locally
+NET_E_REFUSED: int = 5          # connection refused
+NET_E_RESET: int = 6            # connection reset by peer
+NET_E_ABORTED: int = 7          # connection aborted
+NET_E_ADDRINUSE: int = 8        # address already in use
+NET_E_ADDRNOTAVAIL: int = 9     # address not available on this machine
+NET_E_NETUNREACH: int = 10      # network unreachable
+NET_E_HOSTUNREACH: int = 11     # host unreachable
+NET_E_NOTCONN: int = 12         # socket not connected
+NET_E_PIPE: int = 13            # write after the connection was shut down / broken pipe
+NET_E_INVAL: int = 14           # invalid argument
+NET_E_ACCESS: int = 15          # permission denied
+NET_E_MFILE: int = 16           # too many open sockets / files
+NET_E_NOBUFS: int = 17          # out of buffer space or memory
+NET_E_MSGSIZE: int = 18         # datagram too large
+NET_E_BADADDR: int = 19         # an address text that cannot be parsed
+NET_E_NOHOST: int = 20          # name resolution failed
+NET_E_UNSUPPORTED: int = 21     # not supported on this system
+NET_E_INTR: int = 22            # interrupted
+NET_E_AGAIN: int = 23           # temporary failure (name resolution), try again
+NET_E_OTHER: int = 99           # any other operating system error
+
+def err_name(r: int) -> str:
+    """Short name of a result: "OK" for r >= 0, else the name of the code -r ("TIMEOUT", ...)."""
+    if r >= 0:
+        return "OK"
+    c: int = -r
+    if c == NET_E_WOULDBLOCK:
+        return "WOULDBLOCK"
+    if c == NET_E_TIMEOUT:
+        return "TIMEOUT"
+    if c == NET_E_EOF:
+        return "EOF"
+    if c == NET_E_CLOSED:
+        return "CLOSED"
+    if c == NET_E_REFUSED:
+        return "REFUSED"
+    if c == NET_E_RESET:
+        return "RESET"
+    if c == NET_E_ABORTED:
+        return "ABORTED"
+    if c == NET_E_ADDRINUSE:
+        return "ADDRINUSE"
+    if c == NET_E_ADDRNOTAVAIL:
+        return "ADDRNOTAVAIL"
+    if c == NET_E_NETUNREACH:
+        return "NETUNREACH"
+    if c == NET_E_HOSTUNREACH:
+        return "HOSTUNREACH"
+    if c == NET_E_NOTCONN:
+        return "NOTCONN"
+    if c == NET_E_PIPE:
+        return "PIPE"
+    if c == NET_E_INVAL:
+        return "INVAL"
+    if c == NET_E_ACCESS:
+        return "ACCESS"
+    if c == NET_E_MFILE:
+        return "MFILE"
+    if c == NET_E_NOBUFS:
+        return "NOBUFS"
+    if c == NET_E_MSGSIZE:
+        return "MSGSIZE"
+    if c == NET_E_BADADDR:
+        return "BADADDR"
+    if c == NET_E_NOHOST:
+        return "NOHOST"
+    if c == NET_E_UNSUPPORTED:
+        return "UNSUPPORTED"
+    if c == NET_E_INTR:
+        return "INTR"
+    if c == NET_E_AGAIN:
+        return "AGAIN"
+    return "OTHER"
+
+def is_timeout(r: int) -> bool:
+    return r == -NET_E_TIMEOUT
+
+def is_wouldblock(r: int) -> bool:
+    return r == -NET_E_WOULDBLOCK

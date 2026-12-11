@@ -1,0 +1,36 @@
+# Measures loopback TCP throughput and address parse/format speed. Not part of the pass/fail tests.
+#   daomai build tests/bench.tg -o bench.exe   (add --target=linux and the select_linux path for Linux)
+from tigr_net import Conn, Listener, listen, dial, now_ms, parse_ip, parse_sockaddr, ip_text
+from tigr_net._buf import zeros
+
+ln: Listener = listen("127.0.0.1:0", 4)
+cl: Conn = dial("127.0.0.1:" + str(ln.addr().port), 3000)
+sv: Conn = ln.accept()
+total: int = 33554432
+chunk: list[u8] = zeros(65536)
+sink: list[u8] = zeros(65536)
+sent: int = 0
+got: int = 0
+t0: int = now_ms()
+while got < total:
+    if sent < total:
+        w: int = cl.try_write(chunk, 0, 65536)
+        if w > 0:
+            sent += w
+    r: int = sv.try_read(sink, 0, 65536)
+    if r > 0:
+        got += r
+ms: int = now_ms() - t0
+print("tcp loopback " + str(total // 1048576) + " MiB in " + str(ms) + " ms = " + str(total // 1000 // (ms + 1)) + " MB/s")
+t1: int = now_ms()
+n: int = 0
+acc: int = 0
+while n < 20000:
+    a = parse_ip("2001:db8:85a3::8a2e:370:7334")
+    s: str = ip_text(a)
+    acc += len(s)
+    b = parse_sockaddr("192.168.100.200:65535")
+    acc += b.port
+    n += 1
+ms2: int = now_ms() - t1
+print("20000 x (parse_ip v6 + format + parse_sockaddr v4): " + str(ms2) + " ms, " + str(20000 * 1000 // (ms2 + 1)) + " per second (check " + str(acc) + ")")

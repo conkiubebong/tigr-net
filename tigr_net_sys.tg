@@ -1,0 +1,9 @@
+# tigr_net_sys - the system layer tigr_net is built on. This file is the DEFAULT selection:
+# Windows x64 (Winsock). A program that targets Linux puts its own file with this name next to
+# the program (local source files win over installed modules):
+#
+#     # tigr_net_sys.tg  (Linux)
+#     from tigr_net.linux.sys import *
+#
+# The two layers have the same surface; see tigr_net/windows/sys.tg and tigr_net/linux/sys.tg.
+from tigr_net.windows.sys import *

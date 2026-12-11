@@ -1,0 +1,833 @@
+# tigr_net/addr.tg - IP addresses, CIDR prefixes, socket addresses (pure Tigr, no OS calls).
+#
+# Port of the data model and the text rules of Go's net/netip (Addr, Prefix, AddrPort) and of
+# net.SplitHostPort / net.JoinHostPort. Go is BSD-3-Clause, see LICENSE-UPSTREAM.
+# Written in the subset every native back end accepts: no module globals, no virtual calls,
+# no float, no bytearray(n).
+#
+# An address is a value: `IpAddr(fam, b, zone)`. fam is 4 (b holds 4 octets), 6 (16 octets)
+# or 0 (the invalid zero value). Octets are ints 0..255. A zone ("eth0") exists only on IPv6.
+
+_HEX: str = "0123456789abcdef"
+
+class IpAddr:
+    """An IPv4 or IPv6 address. `fam` 0 is the invalid zero value."""
+    fam: int
+    b: list[int]
+    zone: str
+
+    def __init__(self, fam: int, b: list[int], zone: str) -> None:
+        self.fam = fam
+        self.b = b
+        self.zone = zone
+
+    def is_valid(self) -> bool:
+        return self.fam != 0
+
+    def is_v4(self) -> bool:
+        return self.fam == 4
+
+    def is_v6(self) -> bool:
+        return self.fam == 6
+
+    def bit_len(self) -> int:
+        if self.fam == 4:
+            return 32
+        if self.fam == 6:
+            return 128
+        return 0
+
+    def is_4in6(self) -> bool:
+        """True for ::ffff:a.b.c.d (an IPv4 address inside IPv6)."""
+        if self.fam != 6:
+            return False
+        i: int = 0
+        while i < 10:
+            if self.b[i] != 0:
+                return False
+            i += 1
+        return self.b[10] == 255 and self.b[11] == 255
+
+    def unmap(self) -> IpAddr:
+        """The IPv4 address of a ::ffff:a.b.c.d value; any other address unchanged."""
+        if self.is_4in6():
+            return IpAddr(4, [self.b[12], self.b[13], self.b[14], self.b[15]], "")
+        return self
+
+    def group(self, i: int) -> int:
+        """The i-th 16-bit group (0..7) of an IPv6 address."""
+        return self.b[2 * i] * 256 + self.b[2 * i + 1]
+
+    def equals(self, o: IpAddr) -> bool:
+        return self.compare(o) == 0
+
+    def compare(self, o: IpAddr) -> int:
+        """-1, 0, 1: invalid first, IPv4 before IPv6, then the octets, then the zone."""
+        if self.bit_len() < o.bit_len():
+            return -1
+        if self.bit_len() > o.bit_len():
+            return 1
+        i: int = 0
+        n: int = len(self.b)
+        while i < n:
+            if self.b[i] < o.b[i]:
+                return -1
+            if self.b[i] > o.b[i]:
+                return 1
+            i += 1
+        if self.zone < o.zone:
+            return -1
+        if self.zone > o.zone:
+            return 1
+        return 0
+
+    def with_zone(self, zone: str) -> IpAddr:
+        if self.fam != 6:
+            return self
+        return IpAddr(6, self.b, zone)
+
+    def is_unspecified(self) -> bool:
+        if self.fam == 0 or self.zone != "":
+            return False
+        i: int = 0
+        while i < len(self.b):
+            if self.b[i] != 0:
+                return False
+            i += 1
+        return True
+
+    def is_loopback(self) -> bool:
+        a: IpAddr = self.unmap()
+        if a.fam == 4:
+            return a.b[0] == 127
+        if a.fam == 6:
+            i: int = 0
+            while i < 15:
+                if a.b[i] != 0:
+                    return False
+                i += 1
+            return a.b[15] == 1
+        return False
+
+    def is_multicast(self) -> bool:
+        a: IpAddr = self.unmap()
+        if a.fam == 4:
+            return (a.b[0] & 240) == 224
+        if a.fam == 6:
+            return a.b[0] == 255
+        return False
+
+    def is_link_local_unicast(self) -> bool:
+        a: IpAddr = self.unmap()
+        if a.fam == 4:
+            return a.b[0] == 169 and a.b[1] == 254
+        if a.fam == 6:
+            return a.b[0] == 254 and (a.b[1] & 192) == 128
+        return False
+
+    def is_link_local_multicast(self) -> bool:
+        a: IpAddr = self.unmap()
+        if a.fam == 4:
+            return a.b[0] == 224 and a.b[1] == 0 and a.b[2] == 0
+        if a.fam == 6:
+            return a.b[0] == 255 and (a.b[1] & 15) == 2
+        return False
+
+    def is_interface_local_multicast(self) -> bool:
+        if self.fam == 6 and not self.is_4in6():
+            return self.b[0] == 255 and (self.b[1] & 15) == 1
+        return False
+
+    def is_private(self) -> bool:
+        """RFC 1918 (10/8, 172.16/12, 192.168/16) and RFC 4193 (fc00::/7)."""
+        a: IpAddr = self.unmap()
+        if a.fam == 4:
+            return a.b[0] == 10 or (a.b[0] == 172 and (a.b[1] & 240) == 16) or (a.b[0] == 192 and a.b[1] == 168)
+        if a.fam == 6:
+            return (a.b[0] & 254) == 252
+        return False
+
+    def is_global_unicast(self) -> bool:
+        """Same rule as Go: private and unique-local addresses still count as global unicast."""
+        if self.fam == 0:
+            return False
+        a: IpAddr = self.unmap()
+        if a.fam == 4:
+            if a.b[0] == 0 and a.b[1] == 0 and a.b[2] == 0 and a.b[3] == 0:
+                return False
+            if a.b[0] == 255 and a.b[1] == 255 and a.b[2] == 255 and a.b[3] == 255:
+                return False
+        if a.is_unspecified():
+            return False
+        return not a.is_loopback() and not a.is_multicast() and not a.is_link_local_unicast()
+
+    def text(self) -> str:
+        """Go's Addr.String(): dotted quad, RFC 5952 IPv6, ::ffff:a.b.c.d, %zone suffix."""
+        return ip_text(self)
+
+    def text_expanded(self) -> str:
+        """IPv6 with every group four digits and no '::'; IPv4 unchanged."""
+        if self.fam != 6:
+            return ip_text(self)
+        out: str = ""
+        i: int = 0
+        while i < 8:
+            if i > 0:
+                out = out + ":"
+            g: int = self.group(i)
+            out = out + _HEX[(g >> 12) & 15] + _HEX[(g >> 8) & 15] + _HEX[(g >> 4) & 15] + _HEX[g & 15]
+            i += 1
+        if self.zone != "":
+            out = out + "%" + self.zone
+        return out
+
+    def next(self) -> IpAddr:
+        """The next address, or the invalid address after the last one."""
+        if self.fam == 0:
+            return self
+        nb: list[int] = []
+        i: int = 0
+        while i < len(self.b):
+            nb.append(self.b[i])
+            i += 1
+        i = len(nb) - 1
+        while i >= 0:
+            if nb[i] < 255:
+                nb[i] = nb[i] + 1
+                return IpAddr(self.fam, nb, self.zone)
+            nb[i] = 0
+            i -= 1
+        return IpAddr(0, [], "")
+
+    def prev(self) -> IpAddr:
+        """The previous address, or the invalid address before the first one."""
+        if self.fam == 0:
+            return self
+        nb: list[int] = []
+        i: int = 0
+        while i < len(self.b):
+            nb.append(self.b[i])
+            i += 1
+        i = len(nb) - 1
+        while i >= 0:
+            if nb[i] > 0:
+                nb[i] = nb[i] - 1
+                return IpAddr(self.fam, nb, self.zone)
+            nb[i] = 255
+            i -= 1
+        return IpAddr(0, [], "")
+
+    def octets(self) -> list[int]:
+        """A copy of the 4 or 16 octets."""
+        out: list[int] = []
+        i: int = 0
+        while i < len(self.b):
+            out.append(self.b[i])
+            i += 1
+        return out
+
+    def as16(self) -> list[int]:
+        """16 octets; an IPv4 address becomes its ::ffff:a.b.c.d form."""
+        out: list[int] = []
+        if self.fam == 4:
+            i: int = 0
+            while i < 10:
+                out.append(0)
+                i += 1
+            out.append(255)
+            out.append(255)
+            j: int = 0
+            while j < 4:
+                out.append(self.b[j])
+                j += 1
+            return out
+        if self.fam == 6:
+            return self.octets()
+        return out
+
+def ip_invalid() -> IpAddr:
+    return IpAddr(0, [], "")
+
+def ip_v4(a: int, b: int, c: int, d: int) -> IpAddr:
+    return IpAddr(4, [a & 255, b & 255, c & 255, d & 255], "")
+
+def ip_from_octets(o: list[int]) -> IpAddr:
+    """An address from 4 or 16 octets (0..255); the invalid address for any other length."""
+    if len(o) != 4 and len(o) != 16:
+        return ip_invalid()
+    nb: list[int] = []
+    i: int = 0
+    while i < len(o):
+        nb.append(o[i] & 255)
+        i += 1
+    if len(o) == 4:
+        return IpAddr(4, nb, "")
+    return IpAddr(6, nb, "")
+
+def ip_unspecified_v4() -> IpAddr:
+    return ip_v4(0, 0, 0, 0)
+
+def ip_unspecified_v6() -> IpAddr:
+    return ip_from_octets([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0])
+
+def ip_loopback_v4() -> IpAddr:
+    return ip_v4(127, 0, 0, 1)
+
+def ip_loopback_v6() -> IpAddr:
+    return ip_from_octets([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1])
+
+# ----------------------------------------------------------------- formatting ---
+
+def _dec(x: int) -> str:
+    return str(x)
+
+def _hex_group(x: int) -> str:
+    out: str = ""
+    if x >= 4096:
+        out = out + _HEX[(x >> 12) & 15]
+    if x >= 256:
+        out = out + _HEX[(x >> 8) & 15]
+    if x >= 16:
+        out = out + _HEX[(x >> 4) & 15]
+    return out + _HEX[x & 15]
+
+def _text4(b: list[int], off: int) -> str:
+    return _dec(b[off]) + "." + _dec(b[off + 1]) + "." + _dec(b[off + 2]) + "." + _dec(b[off + 3])
+
+def ip_text(ip: IpAddr) -> str:
+    """Go's Addr.String(); "invalid IP" for the zero value."""
+    if ip.fam == 0:
+        return "invalid IP"
+    if ip.fam == 4:
+        return _text4(ip.b, 0)
+    suffix: str = ""
+    if ip.zone != "":
+        suffix = "%" + ip.zone
+    if ip.is_4in6():
+        return "::ffff:" + _text4(ip.b, 12) + suffix
+    # RFC 5952: elide the longest run (>= 2) of zero groups, the first one on a tie.
+    zs: int = 255
+    ze: int = 255
+    i: int = 0
+    while i < 8:
+        j: int = i
+        while j < 8 and ip.group(j) == 0:
+            j += 1
+        l: int = j - i
+        if l >= 2 and l > ze - zs:
+            zs = i
+            ze = j
+        i += 1
+    out: str = ""
+    i = 0
+    while i < 8:
+        if i == zs:
+            out = out + "::"
+            i = ze
+            if i >= 8:
+                break
+        elif i > 0:
+            out = out + ":"
+        out = out + _hex_group(ip.group(i))
+        i += 1
+    return out + suffix
+
+# -------------------------------------------------------------------- parsing ---
+
+class IpParse:
+    """Result of a parse: `ip` (valid when `err` is empty) and `err`, Go's error message."""
+    ip: IpAddr
+    err: str
+
+    def __init__(self, ip: IpAddr, err: str) -> None:
+        self.ip = ip
+        self.err = err
+
+def _fail(msg: str) -> IpParse:
+    return IpParse(ip_invalid(), msg)
+
+def _is_digit(c: int) -> bool:
+    return c >= 48 and c <= 57
+
+def _parse_v4_fields(s: str, off: int, end: int, out: list[int], at: int) -> str:
+    """Parse s[off:end] as four decimal fields into out[at..at+3]. "" on success, else the message."""
+    val: int = 0
+    pos: int = 0
+    dig: int = 0
+    i: int = off
+    while i < end:
+        c: int = ord(s[i])
+        if _is_digit(c):
+            if dig == 1 and val == 0:
+                return "IPv4 field has octet with leading zero"
+            val = val * 10 + c - 48
+            dig += 1
+            if val > 255:
+                return "IPv4 field has value >255"
+        elif c == 46:
+            if i == off or i == end - 1 or ord(s[i - 1]) == 46:
+                return "IPv4 field must have at least one digit"
+            if pos == 3:
+                return "IPv4 address too long"
+            out[at + pos] = val
+            pos += 1
+            val = 0
+            dig = 0
+        else:
+            return "unexpected character"
+        i += 1
+    if pos < 3:
+        return "IPv4 address too short"
+    out[at + 3] = val
+    return ""
+
+def _hexval(c: int) -> int:
+    if c >= 48 and c <= 57:
+        return c - 48
+    if c >= 97 and c <= 102:
+        return c - 87
+    if c >= 65 and c <= 70:
+        return c - 55
+    return -1
+
+def _parse_v6(inp: str) -> IpParse:
+    s: int = 0                      # index into inp where the unparsed rest starts
+    end: int = len(inp)
+    zone: str = ""
+    k: int = 0
+    while k < len(inp):
+        if inp[k] == "%":
+            zone = inp[k + 1:len(inp)]
+            end = k
+            if zone == "":
+                return _fail("zone must be a non-empty string")
+            break
+        k += 1
+    ip: list[int] = []
+    k = 0
+    while k < 16:
+        ip.append(0)
+        k += 1
+    ellipsis: int = -1
+    if end - s >= 2 and inp[s] == ":" and inp[s + 1] == ":":
+        ellipsis = 0
+        s += 2
+        if s == end:
+            return IpParse(IpAddr(6, ip, zone), "")
+    i: int = 0
+    while i < 16:
+        off: int = 0
+        acc: int = 0
+        while s + off < end:
+            hv: int = _hexval(ord(inp[s + off]))
+            if hv < 0:
+                break
+            acc = acc * 16 + hv
+            if off > 3:
+                return _fail("each group must have 4 or less digits")
+            off += 1
+        if off == 0:
+            return _fail("each colon-separated field must have at least one digit")
+        if s + off < end and inp[s + off] == ".":
+            if ellipsis < 0 and i != 12:
+                return _fail("embedded IPv4 address must replace the final 2 fields of the address")
+            if i + 4 > 16:
+                return _fail("too many hex fields to fit an embedded IPv4 at the end of the address")
+            e4: str = _parse_v4_fields(inp, s, end, ip, i)
+            if e4 != "":
+                return _fail(e4)
+            s = end
+            i += 4
+            break
+        ip[i] = (acc >> 8) & 255
+        ip[i + 1] = acc & 255
+        i += 2
+        s += off
+        if s == end:
+            break
+        if inp[s] != ":":
+            return _fail("unexpected character, want colon")
+        elif s + 1 == end:
+            return _fail("colon must be followed by more characters")
+        s += 1
+        if inp[s] == ":":
+            if ellipsis >= 0:
+                return _fail("multiple :: in address")
+            ellipsis = i
+            s += 1
+            if s == end:
+                break
+    if s != end:
+        return _fail("trailing garbage after address")
+    if i < 16:
+        if ellipsis < 0:
+            return _fail("address string too short")
+        n: int = 16 - i
+        j: int = i - 1
+        while j >= ellipsis:
+            ip[j + n] = ip[j]
+            j -= 1
+        j = ellipsis
+        while j < ellipsis + n:
+            ip[j] = 0
+            j += 1
+    elif ellipsis >= 0:
+        return _fail("the :: must expand to at least one field of zeros")
+    return IpParse(IpAddr(6, ip, zone), "")
+
+def parse_ip_ex(text: str) -> IpParse:
+    """Parse an IPv4 or IPv6 literal exactly as Go's netip.ParseAddr does. `err` holds Go's
+    message when it fails: "unable to parse IP", "missing IPv6 address", ..."""
+    n: int = len(text)
+    i: int = 0
+    while i < n:
+        c: str = text[i]
+        if c == ".":
+            o: list[int] = [0, 0, 0, 0]
+            e: str = _parse_v4_fields(text, 0, n, o, 0)
+            if e != "":
+                return _fail(e)
+            return IpParse(IpAddr(4, o, ""), "")
+        if c == ":":
+            return _parse_v6(text)
+        if c == "%":
+            return _fail("missing IPv6 address")
+        i += 1
+    return _fail("unable to parse IP")
+
+def parse_ip(text: str) -> IpAddr:
+    """The address in `text`, or the invalid address (`is_valid()` False)."""
+    return parse_ip_ex(text).ip
+
+# ------------------------------------------------------------------- prefixes ---
+
+class Prefix:
+    """A CIDR prefix: an address and a bit length. `bits` is -1 when invalid."""
+    ip: IpAddr
+    bits: int
+
+    def __init__(self, ip: IpAddr, bits: int) -> None:
+        self.ip = ip
+        self.bits = bits
+
+    def is_valid(self) -> bool:
+        return self.bits >= 0
+
+    def is_single_ip(self) -> bool:
+        return self.bits >= 0 and self.bits == self.ip.bit_len()
+
+    def masked(self) -> Prefix:
+        """The canonical form with the host bits cleared."""
+        if self.bits < 0:
+            return prefix_invalid()
+        return Prefix(_mask_ip(self.ip, self.bits), self.bits)
+
+    def contains(self, ip: IpAddr) -> bool:
+        """An IPv4 address never matches an IPv6 prefix (also not its ::ffff: form); an address
+        with a zone never matches."""
+        if self.bits < 0 or ip.zone != "":
+            return False
+        if self.ip.bit_len() == 0 or self.ip.bit_len() != ip.bit_len():
+            return False
+        full: int = self.bits // 8
+        i: int = 0
+        while i < full:
+            if self.ip.b[i] != ip.b[i]:
+                return False
+            i += 1
+        rem: int = self.bits % 8
+        if rem > 0:
+            m: int = (255 << (8 - rem)) & 255
+            if (self.ip.b[full] & m) != (ip.b[full] & m):
+                return False
+        return True
+
+    def overlaps(self, o: Prefix) -> bool:
+        if self.bits < 0 or o.bits < 0:
+            return False
+        if self.ip.is_v4() != o.ip.is_v4():
+            return False
+        mb: int = self.bits
+        if o.bits < mb:
+            mb = o.bits
+        if mb == 0:
+            return True
+        a: IpAddr = _mask_ip(self.ip, mb)
+        b: IpAddr = _mask_ip(o.ip, mb)
+        return a.equals(b)
+
+    def compare(self, o: Prefix) -> int:
+        c: int = self.masked().ip.compare(o.masked().ip)
+        if c != 0:
+            return c
+        if self.bits < o.bits:
+            return -1
+        if self.bits > o.bits:
+            return 1
+        return self.ip.compare(o.ip)
+
+    def text(self) -> str:
+        if self.bits < 0:
+            if self.ip.fam == 0:
+                return "invalid Prefix"
+            return ip_text(self.ip) + "/invalid"
+        return ip_text(self.ip) + "/" + str(self.bits)
+
+def prefix_invalid() -> Prefix:
+    return Prefix(ip_invalid(), -1)
+
+def _mask_ip(ip: IpAddr, bits: int) -> IpAddr:
+    """ip with every bit after the first `bits` cleared (the zone is dropped)."""
+    nb: list[int] = []
+    i: int = 0
+    while i < len(ip.b):
+        keep: int = bits - i * 8
+        if keep >= 8:
+            nb.append(ip.b[i])
+        elif keep <= 0:
+            nb.append(0)
+        else:
+            nb.append(ip.b[i] & ((255 << (8 - keep)) & 255))
+        i += 1
+    return IpAddr(ip.fam, nb, "")
+
+def prefix_from(ip: IpAddr, bits: int) -> Prefix:
+    """A prefix keeping the host bits of `ip` (like netip.PrefixFrom); bits out of range for the
+    address make it invalid."""
+    if ip.fam == 0 or bits < 0 or bits > ip.bit_len():
+        return Prefix(IpAddr(ip.fam, ip.b, ""), -1)
+    return Prefix(IpAddr(ip.fam, ip.b, ""), bits)
+
+def ip_prefix(ip: IpAddr, bits: int) -> Prefix:
+    """Like netip.Addr.Prefix: keep only the top `bits` bits; invalid if bits is out of range."""
+    if ip.fam == 0 or bits < 0 or bits > ip.bit_len():
+        return prefix_invalid()
+    return Prefix(_mask_ip(ip, bits), bits)
+
+class PrefixParse:
+    prefix: Prefix
+    err: str
+
+    def __init__(self, prefix: Prefix, err: str) -> None:
+        self.prefix = prefix
+        self.err = err
+
+def parse_prefix_ex(text: str) -> PrefixParse:
+    """Parse "192.168.1.0/24" or "2001:db8::/32" as Go's netip.ParsePrefix does (host bits are
+    kept, zones are refused)."""
+    slash: int = -1
+    i: int = len(text) - 1
+    while i >= 0:
+        if text[i] == "/":
+            slash = i
+            break
+        i -= 1
+    if slash < 0:
+        return PrefixParse(prefix_invalid(), "no '/'")
+    r: IpParse = parse_ip_ex(text[0:slash])
+    if r.err != "":
+        return PrefixParse(prefix_invalid(), "ParseAddr(\"" + text[0:slash] + "\"): " + r.err)
+    if r.ip.fam == 6 and r.ip.zone != "":
+        return PrefixParse(prefix_invalid(), "IPv6 zones cannot be present in a prefix")
+    bs: str = text[slash + 1:len(text)]
+    bad: str = "bad bits after slash: \"" + bs + "\""
+    if len(bs) == 0:
+        return PrefixParse(prefix_invalid(), bad)
+    if len(bs) > 1 and (ord(bs[0]) < 49 or ord(bs[0]) > 57):
+        return PrefixParse(prefix_invalid(), bad)
+    bits: int = 0
+    if len(bs) > 19:
+        return PrefixParse(prefix_invalid(), bad)
+    j: int = 0
+    while j < len(bs):
+        c: int = ord(bs[j])
+        if not _is_digit(c):
+            return PrefixParse(prefix_invalid(), bad)
+        if j < 17:
+            bits = bits * 10 + c - 48
+        else:
+            bits = 100000000
+        j += 1
+    if bits > r.ip.bit_len():
+        return PrefixParse(prefix_invalid(), "prefix length out of range")
+    return PrefixParse(prefix_from(r.ip, bits), "")
+
+def parse_prefix(text: str) -> Prefix:
+    """The prefix in `text`, or an invalid prefix (`is_valid()` False)."""
+    return parse_prefix_ex(text).prefix
+
+# ------------------------------------------------------------ socket addresses ---
+
+class SockAddr:
+    """An IP address and a port, like netip.AddrPort."""
+    ip: IpAddr
+    port: int
+
+    def __init__(self, ip: IpAddr, port: int) -> None:
+        self.ip = ip
+        self.port = port
+
+    def is_valid(self) -> bool:
+        return self.ip.fam != 0
+
+    def equals(self, o: SockAddr) -> bool:
+        return self.port == o.port and self.ip.equals(o.ip)
+
+    def compare(self, o: SockAddr) -> int:
+        c: int = self.ip.compare(o.ip)
+        if c != 0:
+            return c
+        if self.port < o.port:
+            return -1
+        if self.port > o.port:
+            return 1
+        return 0
+
+    def text(self) -> str:
+        """"1.2.3.4:80" or "[::1]:80" (Go's AddrPort.String)."""
+        if self.ip.fam == 0:
+            return "invalid AddrPort"
+        if self.ip.fam == 4:
+            return ip_text(self.ip) + ":" + str(self.port)
+        return "[" + ip_text(self.ip) + "]:" + str(self.port)
+
+def sockaddr_invalid() -> SockAddr:
+    return SockAddr(ip_invalid(), 0)
+
+class SockAddrParse:
+    addr: SockAddr
+    err: str
+
+    def __init__(self, addr: SockAddr, err: str) -> None:
+        self.addr = addr
+        self.err = err
+
+def _sfail(msg: str) -> SockAddrParse:
+    return SockAddrParse(sockaddr_invalid(), msg)
+
+def parse_port(text: str) -> int:
+    """A decimal port 0..65535 (digits only), or -1."""
+    if len(text) == 0 or len(text) > 5:
+        return -1
+    v: int = 0
+    i: int = 0
+    while i < len(text):
+        c: int = ord(text[i])
+        if not _is_digit(c):
+            return -1
+        v = v * 10 + c - 48
+        i += 1
+    if v > 65535:
+        return -1
+    return v
+
+def parse_sockaddr_ex(text: str) -> SockAddrParse:
+    """Parse "1.2.3.4:80" / "[::1]:80" like netip.ParseAddrPort: both parts numeric, an IPv6
+    literal needs brackets and brackets need IPv6."""
+    colon: int = -1
+    i: int = len(text) - 1
+    while i >= 0:
+        if text[i] == ":":
+            colon = i
+            break
+        i -= 1
+    if colon < 0:
+        return _sfail("not an ip:port")
+    host: str = text[0:colon]
+    port: str = text[colon + 1:len(text)]
+    if len(host) == 0:
+        return _sfail("no IP")
+    if len(port) == 0:
+        return _sfail("no port")
+    v6: bool = False
+    if host[0] == "[":
+        if len(host) < 2 or host[len(host) - 1] != "]":
+            return _sfail("missing ]")
+        host = host[1:len(host) - 1]
+        v6 = True
+    p: int = parse_port(port)
+    if p < 0:
+        return _sfail("invalid port \"" + port + "\" parsing \"" + text + "\"")
+    r: IpParse = parse_ip_ex(host)
+    if r.err != "":
+        return _sfail(r.err)
+    if v6 and r.ip.fam == 4:
+        return _sfail("invalid ip:port \"" + text + "\", square brackets can only be used with IPv6 addresses")
+    if (not v6) and r.ip.fam == 6:
+        return _sfail("invalid ip:port \"" + text + "\", IPv6 addresses must be surrounded by square brackets")
+    return SockAddrParse(SockAddr(r.ip, p), "")
+
+def parse_sockaddr(text: str) -> SockAddr:
+    """The socket address in `text`, or the invalid one (`is_valid()` False)."""
+    return parse_sockaddr_ex(text).addr
+
+class HostPort:
+    """Result of split_host_port: `err` empty on success."""
+    host: str
+    port: str
+    err: str
+
+    def __init__(self, host: str, port: str, err: str) -> None:
+        self.host = host
+        self.port = port
+        self.err = err
+
+def split_host_port(hostport: str) -> HostPort:
+    """Go's net.SplitHostPort: "host:port", "[v6]:port", "[v6%zone]:port"."""
+    n: int = len(hostport)
+    i: int = n - 1
+    while i >= 0:
+        if hostport[i] == ":":
+            break
+        i -= 1
+    if i < 0:
+        return HostPort("", "", "missing port in address")
+    j: int = 0
+    k: int = 0
+    host: str = ""
+    if hostport[0] == "[":
+        end: int = -1
+        q: int = 0
+        while q < n:
+            if hostport[q] == "]":
+                end = q
+                break
+            q += 1
+        if end < 0:
+            return HostPort("", "", "missing ']' in address")
+        if end + 1 == n:
+            return HostPort("", "", "missing port in address")
+        if end + 1 != i:
+            if hostport[end + 1] == ":":
+                return HostPort("", "", "too many colons in address")
+            return HostPort("", "", "missing port in address")
+        host = hostport[1:end]
+        j = 1
+        k = end + 1
+    else:
+        host = hostport[0:i]
+        q2: int = 0
+        while q2 < len(host):
+            if host[q2] == ":":
+                return HostPort("", "", "too many colons in address")
+            q2 += 1
+    q3: int = j
+    while q3 < n:
+        if hostport[q3] == "[":
+            return HostPort("", "", "unexpected '[' in address")
+        q3 += 1
+    q4: int = k
+    while q4 < n:
+        if hostport[q4] == "]":
+            return HostPort("", "", "unexpected ']' in address")
+        q4 += 1
+    return HostPort(host, hostport[i + 1:n], "")
+
+def join_host_port(host: str, port: str) -> str:
+    """Go's net.JoinHostPort: brackets a host that contains a colon."""
+    i: int = 0
+    while i < len(host):
+        if host[i] == ":":
+            return "[" + host + "]:" + port
+        i += 1
+    return host + ":" + port

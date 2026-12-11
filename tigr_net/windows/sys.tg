@@ -1,0 +1,620 @@
+# tigr_net/windows/sys.tg - the Windows x64 system layer of tigr_net: Winsock 2 through
+# `@extern("C", dll="ws2_32.dll")`. Same surface as tigr_net/linux/sys.tg. Every extern takes
+# plain ints (addresses of one native scratch block); `mem.read_*` / `mem.write_*` move bytes
+# between the caller's `list[u8]` and that block. Single threaded.
+#
+# tigr_net_sys (the module sock.tg imports) re-exports exactly this surface. Windows is the
+# default selection (the shipped tigr_net_sys.tg); a Linux program replaces it with
+#     from tigr_net.linux.sys import *
+#
+# Behaviour made identical to Linux on purpose:
+#   - every socket is non-blocking and not inheritable by default (Winsock sockets are created
+#     non-inheritable by socket() on current Windows);
+#   - an oversized datagram is cut and reported as the cut length (Winsock reports
+#     WSAEMSGSIZE, Linux cuts silently);
+#   - UDP sockets do not surface "port unreachable" of an earlier send as a receive error
+#     (SIO_UDP_CONNRESET is switched off);
+#   - SO_REUSEADDR is never set on a listener: on Windows it would allow stealing a port.
+
+import mem
+import time
+from tigr_net.errors import NET_E_WOULDBLOCK, NET_E_TIMEOUT, NET_E_REFUSED, NET_E_RESET, NET_E_ABORTED, NET_E_ADDRINUSE, NET_E_ADDRNOTAVAIL, NET_E_NETUNREACH, NET_E_HOSTUNREACH, NET_E_NOTCONN, NET_E_PIPE, NET_E_INVAL, NET_E_ACCESS, NET_E_MFILE, NET_E_NOBUFS, NET_E_MSGSIZE, NET_E_NOHOST, NET_E_UNSUPPORTED, NET_E_INTR, NET_E_AGAIN, NET_E_OTHER
+
+SYS_NAME: str = "windows"
+SYS_AF_INET: int = 2
+SYS_AF_INET6: int = 23
+SYS_SA_V4: int = 16
+SYS_SA_V6: int = 28
+SYS_SA_MAX: int = 28
+
+SYS_STREAM: int = 1
+SYS_DGRAM: int = 2
+
+SYS_EV_READ: int = 1
+SYS_EV_WRITE: int = 2
+SYS_EV_ERROR: int = 4
+SYS_EV_HUP: int = 8
+
+SYS_OPT_NODELAY: int = 1
+SYS_OPT_REUSEADDR: int = 2
+SYS_OPT_KEEPALIVE: int = 3
+SYS_OPT_BROADCAST: int = 4
+SYS_OPT_V6ONLY: int = 5
+SYS_OPT_RCVBUF: int = 6
+SYS_OPT_SNDBUF: int = 7
+
+SYS_SHUT_RD: int = 0
+SYS_SHUT_WR: int = 1
+SYS_SHUT_BOTH: int = 2
+
+SYS_CHUNK: int = 65536          # largest single send / recv
+
+# scratch block layout (offsets)
+_O_SA1: int = 0                 # 64: sockaddr in
+_O_SA2: int = 64                # 64: sockaddr out
+_O_LEN: int = 128               # 32: int cells (length, option value, ioctl value, bytes returned)
+_O_HINT: int = 160              # 48: addrinfo hints
+_O_RES: int = 208               # 8: addrinfo* result
+_O_STR: int = 256               # 256: host name as C string
+_O_FDW: int = 512               # 520: fd_set (write)
+_O_FDE: int = 1040              # 520: fd_set (except)
+_O_TV: int = 1568               # 8: timeval
+_O_POLL: int = 1600             # 16 * 256: WSAPOLLFD array
+_O_DATA: int = 8192             # SYS_CHUNK bytes of payload
+_SCRATCH: int = 8192 + 65536
+
+# _ST[0] initialised, [1] scratch block address, [2] last OS error
+_ST: list[int] = [0, 0, 0]
+
+@extern("C", dll="ws2_32.dll", name="WSAStartup")
+def _w_WSAStartup(version: u16, data: int) -> i32:
+    pass
+
+@extern("C", dll="ws2_32.dll", name="WSAGetLastError")
+def _w_WSAGetLastError() -> i32:
+    pass
+
+@extern("C", dll="ws2_32.dll", name="socket")
+def _w_socket(af: i32, kind: i32, proto: i32) -> int:
+    pass
+
+@extern("C", dll="ws2_32.dll", name="closesocket")
+def _w_closesocket(s: int) -> i32:
+    pass
+
+@extern("C", dll="ws2_32.dll", name="ioctlsocket")
+def _w_ioctlsocket(s: int, cmd: u32, argp: int) -> i32:
+    pass
+
+@extern("C", dll="ws2_32.dll", name="WSAIoctl")
+def _w_WSAIoctl(s: int, code: u32, inbuf: int, insize: u32, outbuf: int, outsize: u32, ret: int, ov: int, cb: int) -> i32:
+    pass
+
+@extern("C", dll="ws2_32.dll", name="connect")
+def _w_connect(s: int, sa: int, n: i32) -> i32:
+    pass
+
+@extern("C", dll="ws2_32.dll", name="bind")
+def _w_bind(s: int, sa: int, n: i32) -> i32:
+    pass
+
+@extern("C", dll="ws2_32.dll", name="listen")
+def _w_listen(s: int, backlog: i32) -> i32:
+    pass
+
+@extern("C", dll="ws2_32.dll", name="accept")
+def _w_accept(s: int, sa: int, n: int) -> int:
+    pass
+
+@extern("C", dll="ws2_32.dll", name="send")
+def _w_send(s: int, buf: int, n: i32, flags: i32) -> i32:
+    pass
+
+@extern("C", dll="ws2_32.dll", name="recv")
+def _w_recv(s: int, buf: int, n: i32, flags: i32) -> i32:
+    pass
+
+@extern("C", dll="ws2_32.dll", name="sendto")
+def _w_sendto(s: int, buf: int, n: i32, flags: i32, sa: int, salen: i32) -> i32:
+    pass
+
+@extern("C", dll="ws2_32.dll", name="recvfrom")
+def _w_recvfrom(s: int, buf: int, n: i32, flags: i32, sa: int, salen: int) -> i32:
+    pass
+
+@extern("C", dll="ws2_32.dll", name="getsockname")
+def _w_getsockname(s: int, sa: int, n: int) -> i32:
+    pass
+
+@extern("C", dll="ws2_32.dll", name="getpeername")
+def _w_getpeername(s: int, sa: int, n: int) -> i32:
+    pass
+
+@extern("C", dll="ws2_32.dll", name="setsockopt")
+def _w_setsockopt(s: int, level: i32, name: i32, val: int, n: i32) -> i32:
+    pass
+
+@extern("C", dll="ws2_32.dll", name="getsockopt")
+def _w_getsockopt(s: int, level: i32, name: i32, val: int, n: int) -> i32:
+    pass
+
+@extern("C", dll="ws2_32.dll", name="shutdown")
+def _w_shutdown(s: int, how: i32) -> i32:
+    pass
+
+@extern("C", dll="ws2_32.dll", name="WSAPoll")
+def _w_WSAPoll(fds: int, n: u32, timeout: i32) -> i32:
+    pass
+
+@extern("C", dll="ws2_32.dll", name="select")
+def _w_select(nfds: i32, r: int, w: int, e: int, tv: int) -> i32:
+    pass
+
+@extern("C", dll="ws2_32.dll", name="getaddrinfo")
+def _w_getaddrinfo(node: int, service: int, hints: int, res: int) -> i32:
+    pass
+
+@extern("C", dll="ws2_32.dll", name="freeaddrinfo")
+def _w_freeaddrinfo(ai: int) -> None:
+    pass
+
+# ----------------------------------------------------------------- basics ---
+
+def _s() -> int:
+    """The scratch block (allocated on first use)."""
+    if _ST[1] == 0:
+        _ST[1] = mem.alloc(_SCRATCH)
+    return _ST[1]
+
+def _map_wsa(e: int) -> int:
+    """Portable code (positive) of a Winsock error number."""
+    _ST[2] = e
+    if e == 10035 or e == 10036 or e == 10037:
+        return NET_E_WOULDBLOCK
+    if e == 10004:
+        return NET_E_INTR
+    if e == 10060:
+        return NET_E_TIMEOUT
+    if e == 10061:
+        return NET_E_REFUSED
+    if e == 10054:
+        return NET_E_RESET
+    if e == 10053:
+        return NET_E_ABORTED
+    if e == 10048:
+        return NET_E_ADDRINUSE
+    if e == 10049:
+        return NET_E_ADDRNOTAVAIL
+    if e == 10051 or e == 10050 or e == 10052:
+        return NET_E_NETUNREACH
+    if e == 10065 or e == 10064:
+        return NET_E_HOSTUNREACH
+    if e == 10057:
+        return NET_E_NOTCONN
+    if e == 10058:
+        return NET_E_PIPE
+    if e == 10022 or e == 10014 or e == 10038 or e == 10056 or e == 10045:
+        return NET_E_INVAL
+    if e == 10013:
+        return NET_E_ACCESS
+    if e == 10024:
+        return NET_E_MFILE
+    if e == 10055:
+        return NET_E_NOBUFS
+    if e == 10040:
+        return NET_E_MSGSIZE
+    if e == 10047 or e == 10043 or e == 10044 or e == 10046:
+        return NET_E_UNSUPPORTED
+    if e == 11002:
+        return NET_E_AGAIN
+    if e == 11001 or e == 11003 or e == 11004:
+        return NET_E_NOHOST
+    return NET_E_OTHER
+
+def _fail() -> int:
+    """-portable code of the current Winsock error."""
+    e: int = int(_w_WSAGetLastError())
+    if e == 0:
+        e = 10022
+    return -_map_wsa(e)
+
+def sys_os_error() -> int:
+    """The raw Winsock error number of the last failed call."""
+    return _ST[2]
+
+def sys_init() -> int:
+    """WSAStartup(2.2) once per process: 0 or -code."""
+    if _ST[0] == 1:
+        return 0
+    s: int = _s()
+    rc: int = int(_w_WSAStartup(u16(514), s + _O_DATA))
+    if rc != 0:
+        return -_map_wsa(rc)
+    _ST[0] = 1
+    return 0
+
+def sys_now_ms() -> int:
+    """Monotonic milliseconds."""
+    return int(time.monotonic() * 1000.0)
+
+def sys_socket(fam: int, kind: int) -> int:
+    """A new non-blocking socket: handle >= 0 or -code. fam 4 or 6."""
+    st: int = sys_init()
+    if st < 0:
+        return st
+    af: int = SYS_AF_INET
+    if fam == 6:
+        af = SYS_AF_INET6
+    proto: int = 6
+    if kind == SYS_DGRAM:
+        proto = 17
+    fd: int = _w_socket(i32(af), i32(kind), i32(proto))
+    if fd == -1:
+        return _fail()
+    s: int = _s()
+    mem.write_u32(s + _O_LEN, 1)
+    if int(_w_ioctlsocket(fd, u32(2147772030), s + _O_LEN)) != 0:      # FIONBIO
+        e: int = _fail()
+        _w_closesocket(fd)
+        return e
+    if kind == SYS_DGRAM:
+        mem.write_u32(s + _O_LEN, 0)                                    # BOOL FALSE
+        _w_WSAIoctl(fd, u32(2550136844), s + _O_LEN, u32(4), 0, u32(0), s + _O_LEN + 8, 0, 0)   # SIO_UDP_CONNRESET
+    return fd
+
+def sys_close(fd: int) -> int:
+    if int(_w_closesocket(fd)) != 0:
+        return _fail()
+    return 0
+
+# --------------------------------------------------------- sockaddr copies ---
+
+def _put_sa(sa: list[u8], at: int) -> None:
+    s: int = _s()
+    i: int = 0
+    while i < len(sa):
+        mem.write_u8(s + at + i, int(sa[i]))
+        i += 1
+
+def _get_sa(sa: list[u8], at: int, n: int) -> None:
+    s: int = _s()
+    i: int = 0
+    while i < n and i < len(sa):
+        sa[i] = u8(mem.read_u8(s + at + i))
+        i += 1
+
+def sys_connect(fd: int, sa: list[u8]) -> int:
+    """0 connected, 1 in progress (wait with sys_connect_wait), or -code."""
+    _put_sa(sa, _O_SA1)
+    if int(_w_connect(fd, _s() + _O_SA1, i32(len(sa)))) == 0:
+        return 0
+    e: int = int(_w_WSAGetLastError())
+    if e == 10035 or e == 10036:
+        return 1
+    return -_map_wsa(e)
+
+def _fdset_one(at: int, fd: int) -> None:
+    s: int = _s()
+    mem.write_u32(s + at, 1)
+    mem.write_u64(s + at + 8, fd)
+
+def sys_connect_wait(fd: int, timeout_ms: int) -> int:
+    """After sys_connect returned 1: 0 when connected, else -code (-NET_E_TIMEOUT included).
+    Winsock reports a failed non-blocking connect in the except set of select()."""
+    s: int = _s()
+    _fdset_one(_O_FDW, fd)
+    _fdset_one(_O_FDE, fd)
+    n: int = 0
+    if timeout_ms >= 0:
+        mem.write_i32(s + _O_TV, timeout_ms // 1000)
+        mem.write_i32(s + _O_TV + 4, (timeout_ms % 1000) * 1000)
+        n = int(_w_select(i32(0), 0, s + _O_FDW, s + _O_FDE, s + _O_TV))
+    else:
+        n = int(_w_select(i32(0), 0, s + _O_FDW, s + _O_FDE, 0))
+    if n < 0:
+        return _fail()
+    if n == 0:
+        return -NET_E_TIMEOUT
+    if mem.read_u32(s + _O_FDE) != 0:
+        mem.write_i32(s + _O_LEN, 4)
+        mem.write_i32(s + _O_LEN + 8, 0)
+        if int(_w_getsockopt(fd, i32(65535), i32(4103), s + _O_LEN + 8, s + _O_LEN)) != 0:
+            return _fail()
+        err: int = mem.read_i32(s + _O_LEN + 8)
+        if err == 0:
+            return -NET_E_REFUSED
+        return -_map_wsa(err)
+    return 0
+
+def sys_bind(fd: int, sa: list[u8], reuse: bool) -> int:
+    """bind. `reuse` is ignored on Windows (a closed port can be bound again at once)."""
+    _put_sa(sa, _O_SA1)
+    if int(_w_bind(fd, _s() + _O_SA1, i32(len(sa)))) != 0:
+        return _fail()
+    return 0
+
+def sys_listen(fd: int, backlog: int) -> int:
+    if int(_w_listen(fd, i32(backlog))) != 0:
+        return _fail()
+    return 0
+
+def sys_accept(fd: int, sa_out: list[u8]) -> int:
+    """A new non-blocking socket with the peer address in sa_out, -NET_E_WOULDBLOCK, or -code."""
+    s: int = _s()
+    mem.write_i32(s + _O_LEN, 64)
+    r: int = _w_accept(fd, s + _O_SA2, s + _O_LEN)
+    if r == -1:
+        return _fail()
+    mem.write_u32(s + _O_LEN + 8, 1)
+    if int(_w_ioctlsocket(r, u32(2147772030), s + _O_LEN + 8)) != 0:
+        e: int = _fail()
+        _w_closesocket(r)
+        return e
+    _get_sa(sa_out, _O_SA2, SYS_SA_MAX)
+    return r
+
+def _in_copy(buf: list[u8], off: int, n: int) -> None:
+    d: int = _s() + _O_DATA
+    i: int = 0
+    while i < n:
+        mem.write_u8(d + i, int(buf[off + i]))
+        i += 1
+
+def _out_copy(buf: list[u8], off: int, n: int) -> None:
+    d: int = _s() + _O_DATA
+    i: int = 0
+    while i < n:
+        buf[off + i] = u8(mem.read_u8(d + i))
+        i += 1
+
+def sys_send(fd: int, buf: list[u8], off: int, n: int) -> int:
+    """One send of at most SYS_CHUNK bytes: bytes taken, -NET_E_WOULDBLOCK, or -code."""
+    if n > SYS_CHUNK:
+        n = SYS_CHUNK
+    _in_copy(buf, off, n)
+    r: int = int(_w_send(fd, _s() + _O_DATA, i32(n), i32(0)))
+    if r < 0:
+        return _fail()
+    return r
+
+def sys_recv(fd: int, buf: list[u8], off: int, n: int) -> int:
+    """One recv of at most SYS_CHUNK bytes: > 0 data, 0 end of stream, -NET_E_WOULDBLOCK, -code."""
+    if n > SYS_CHUNK:
+        n = SYS_CHUNK
+    r: int = int(_w_recv(fd, _s() + _O_DATA, i32(n), i32(0)))
+    if r < 0:
+        return _fail()
+    _out_copy(buf, off, r)
+    return r
+
+def sys_sendto(fd: int, buf: list[u8], off: int, n: int, sa: list[u8]) -> int:
+    if n > SYS_CHUNK:
+        return -NET_E_MSGSIZE
+    _in_copy(buf, off, n)
+    _put_sa(sa, _O_SA1)
+    r: int = int(_w_sendto(fd, _s() + _O_DATA, i32(n), i32(0), _s() + _O_SA1, i32(len(sa))))
+    if r < 0:
+        return _fail()
+    return r
+
+def sys_recvfrom(fd: int, buf: list[u8], off: int, n: int, sa_out: list[u8]) -> int:
+    """A datagram (possibly empty) with the sender in sa_out; a datagram longer than n is cut."""
+    if n > SYS_CHUNK:
+        n = SYS_CHUNK
+    s: int = _s()
+    mem.write_i32(s + _O_LEN, 64)
+    r: int = int(_w_recvfrom(fd, s + _O_DATA, i32(n), i32(0), s + _O_SA2, s + _O_LEN))
+    if r < 0:
+        if int(_w_WSAGetLastError()) == 10040:      # WSAEMSGSIZE: the datagram was cut to n bytes
+            _get_sa(sa_out, _O_SA2, SYS_SA_MAX)
+            _out_copy(buf, off, n)
+            return n
+        return _fail()
+    _get_sa(sa_out, _O_SA2, SYS_SA_MAX)
+    _out_copy(buf, off, r)
+    return r
+
+def sys_local(fd: int, sa_out: list[u8]) -> int:
+    s: int = _s()
+    mem.write_i32(s + _O_LEN, 64)
+    if int(_w_getsockname(fd, s + _O_SA2, s + _O_LEN)) != 0:
+        return _fail()
+    _get_sa(sa_out, _O_SA2, SYS_SA_MAX)
+    return 0
+
+def sys_peer(fd: int, sa_out: list[u8]) -> int:
+    s: int = _s()
+    mem.write_i32(s + _O_LEN, 64)
+    if int(_w_getpeername(fd, s + _O_SA2, s + _O_LEN)) != 0:
+        return _fail()
+    _get_sa(sa_out, _O_SA2, SYS_SA_MAX)
+    return 0
+
+# ----------------------------------------------------------------- options ---
+
+def sys_set_opt(fd: int, opt: int, value: int) -> int:
+    level: int = 65535
+    name: int = 0
+    if opt == SYS_OPT_NODELAY:
+        level = 6
+        name = 1
+    elif opt == SYS_OPT_REUSEADDR:
+        name = 4
+    elif opt == SYS_OPT_KEEPALIVE:
+        name = 8
+    elif opt == SYS_OPT_BROADCAST:
+        name = 32
+    elif opt == SYS_OPT_V6ONLY:
+        level = 41
+        name = 27
+    elif opt == SYS_OPT_RCVBUF:
+        name = 4098
+    elif opt == SYS_OPT_SNDBUF:
+        name = 4097
+    else:
+        return -NET_E_INVAL
+    s: int = _s()
+    mem.write_i32(s + _O_LEN + 8, value)
+    if int(_w_setsockopt(fd, i32(level), i32(name), s + _O_LEN + 8, i32(4))) != 0:
+        return _fail()
+    return 0
+
+def sys_get_opt(fd: int, opt: int) -> int:
+    level: int = 65535
+    name: int = 0
+    if opt == SYS_OPT_NODELAY:
+        level = 6
+        name = 1
+    elif opt == SYS_OPT_REUSEADDR:
+        name = 4
+    elif opt == SYS_OPT_KEEPALIVE:
+        name = 8
+    elif opt == SYS_OPT_BROADCAST:
+        name = 32
+    elif opt == SYS_OPT_V6ONLY:
+        level = 41
+        name = 27
+    elif opt == SYS_OPT_RCVBUF:
+        name = 4098
+    elif opt == SYS_OPT_SNDBUF:
+        name = 4097
+    else:
+        return -NET_E_INVAL
+    s: int = _s()
+    mem.write_i32(s + _O_LEN, 4)
+    mem.write_i32(s + _O_LEN + 8, 0)
+    if int(_w_getsockopt(fd, i32(level), i32(name), s + _O_LEN + 8, s + _O_LEN)) != 0:
+        return _fail()
+    return mem.read_i32(s + _O_LEN + 8)
+
+def sys_shutdown(fd: int, how: int) -> int:
+    if int(_w_shutdown(fd, i32(how))) != 0:
+        return _fail()
+    return 0
+
+# -------------------------------------------------------------------- poll ---
+
+def _ev_in(want: int) -> int:
+    e: int = 0
+    if (want & SYS_EV_READ) != 0:
+        e = e | 256         # POLLRDNORM
+    if (want & SYS_EV_WRITE) != 0:
+        e = e | 16          # POLLWRNORM
+    return e
+
+def _ev_out(x: int) -> int:
+    o: int = 0
+    if (x & 768) != 0:      # POLLRDNORM | POLLRDBAND
+        o = o | SYS_EV_READ
+    if (x & 16) != 0:
+        o = o | SYS_EV_WRITE
+    if (x & 5) != 0:        # POLLERR (1) | POLLNVAL (4)
+        o = o | SYS_EV_ERROR
+    if (x & 2) != 0:        # POLLHUP
+        o = o | SYS_EV_HUP
+    return o
+
+def sys_poll(fds: list[int], ev: list[int], rev: list[int], n: int, timeout_ms: int) -> int:
+    """Wait for readiness of fds[0..n) (n <= 255). `ev` holds SYS_EV_READ / SYS_EV_WRITE
+    interest bits, `rev` receives SYS_EV_* result bits. Returns the number of ready
+    sockets, 0 on timeout, or -code. timeout_ms < 0 waits forever."""
+    if n > 255:
+        return -NET_E_INVAL
+    s: int = _s()
+    b: int = s + _O_POLL
+    i: int = 0
+    while i < n:
+        mem.write_u64(b + 16 * i, fds[i])
+        mem.write_u16(b + 16 * i + 8, _ev_in(ev[i]))
+        mem.write_u16(b + 16 * i + 10, 0)
+        i += 1
+    if n == 0:
+        return 0
+    r: int = int(_w_WSAPoll(b, u32(n), i32(timeout_ms)))
+    if r < 0:
+        return _fail()
+    i = 0
+    while i < n:
+        rev[i] = _ev_out(mem.read_u16(b + 16 * i + 10))
+        i += 1
+    return r
+
+def sys_wait(fd: int, events: int, timeout_ms: int) -> int:
+    """Wait on one socket: result bits (SYS_EV_*), 0 on timeout, or -code."""
+    s: int = _s()
+    b: int = s + _O_POLL + 16 * 255
+    mem.write_u64(b, fd)
+    mem.write_u16(b + 8, _ev_in(events))
+    mem.write_u16(b + 10, 0)
+    r: int = int(_w_WSAPoll(b, u32(1), i32(timeout_ms)))
+    if r < 0:
+        return _fail()
+    if r == 0:
+        return 0
+    return _ev_out(mem.read_u16(b + 10))
+
+# ----------------------------------------------------------------- resolve ---
+
+def sys_resolve(host: str, fam: int) -> list[int]:
+    """getaddrinfo. Result: [count or -code, then count records of 18 ints:
+    family (4 or 6), 16 address octets (IPv4 in the first 4), scope id]. fam 0 asks for both."""
+    out: list[int] = []
+    st: int = sys_init()
+    if st < 0:
+        out.append(st)
+        return out
+    s: int = _s()
+    raw: list[u8] = host.encode_utf8z()
+    if len(raw) > 255:
+        out.append(-NET_E_NOHOST)
+        return out
+    i: int = 0
+    while i < len(raw):
+        mem.write_u8(s + _O_STR + i, int(raw[i]))
+        i += 1
+    h: int = s + _O_HINT
+    mem.write_i32(h + 4, 0)
+    if fam == 4:
+        mem.write_i32(h + 4, 2)
+    elif fam == 6:
+        mem.write_i32(h + 4, 23)
+    mem.write_i32(h + 8, 1)                 # SOCK_STREAM: one record per address
+    mem.write_u64(s + _O_RES, 0)
+    rc: int = int(_w_getaddrinfo(s + _O_STR, 0, h, s + _O_RES))
+    if rc != 0:
+        out.append(-_map_wsa(rc))
+        return out
+    head: int = mem.read_u64(s + _O_RES)
+    ai: int = head
+    count: int = 0
+    recs: list[int] = []
+    while ai != 0:
+        family: int = mem.read_i32(ai + 4)
+        sa: int = mem.read_u64(ai + 32)
+        if family == 2 and sa != 0:
+            recs.append(4)
+            j: int = 0
+            while j < 4:
+                recs.append(mem.read_u8(sa + 4 + j))
+                j += 1
+            while j < 16:
+                recs.append(0)
+                j += 1
+            recs.append(0)
+            count += 1
+        elif family == 23 and sa != 0:
+            recs.append(6)
+            j2: int = 0
+            while j2 < 16:
+                recs.append(mem.read_u8(sa + 8 + j2))
+                j2 += 1
+            recs.append(mem.read_u32(sa + 24))
+            count += 1
+        ai = mem.read_u64(ai + 40)
+    _w_freeaddrinfo(head)
+    out.append(count)
+    k: int = 0
+    while k < len(recs):
+        out.append(recs[k])
+        k += 1
+    return out

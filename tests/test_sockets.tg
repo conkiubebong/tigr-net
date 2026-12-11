@@ -1,0 +1,215 @@
+# Real loopback sockets on ports the operating system picks (port 0). Native build only:
+#   daomai build tests/test_sockets.tg -o test_sockets.exe          (Windows)
+#   daomai build tests/test_sockets.tg --target=linux -o test_sockets   (Linux; needs the
+#   tigr_net_sys.tg that selects the Linux layer next to it, see tests/run_tests.ps1)
+from testkit import check, check_eq, check_str, finish
+from tigr_net import Conn, Listener, PacketConn, Poller, SockAddr, Resolved, listen, dial, listen_packet, dial_udp, resolve, now_ms, deadline_after, remaining_ms, err_name, platform
+from tigr_net import NET_E_TIMEOUT, NET_E_EOF, NET_E_CLOSED, NET_E_REFUSED, NET_E_WOULDBLOCK, NET_E_BADADDR, READABLE, WRITABLE, EV_READ, EV_WRITE
+from tigr_net._buf import zeros
+
+def pattern(n: int, seed: int) -> list[u8]:
+    out: list[u8] = zeros(n)
+    i: int = 0
+    while i < n:
+        out[i] = u8((i * 7 + seed) & 255)
+        i += 1
+    return out
+
+def same(a: list[u8], ao: int, b: list[u8], bo: int, n: int) -> bool:
+    i: int = 0
+    while i < n:
+        if a[ao + i] != b[bo + i]:
+            return False
+        i += 1
+    return True
+
+print("platform " + platform())
+
+# ---- listen on a free port, dial, accept
+ln: Listener = listen("127.0.0.1:0", 16)
+check_eq(ln.err, 0, "listen " + err_name(ln.err))
+la: SockAddr = ln.addr()
+check(la.is_valid() and la.port > 0 and la.ip.text() == "127.0.0.1", "listener addr " + la.text())
+port: int = la.port
+
+ln.set_deadline(50)
+t0: int = now_ms()
+none: Conn = ln.accept()
+check_eq(none.err, -NET_E_TIMEOUT, "accept times out when nobody connects")
+check(now_ms() - t0 >= 40, "accept waited about 50 ms")
+ln.set_deadline(-1)
+check_eq(ln.try_accept().err, -NET_E_WOULDBLOCK, "try_accept with nobody is WOULDBLOCK")
+
+cl: Conn = dial("127.0.0.1:" + str(port), 3000)
+check_eq(cl.err, 0, "dial " + err_name(cl.err))
+sv: Conn = ln.accept()
+check_eq(sv.err, 0, "accept " + err_name(sv.err))
+check(cl.remote_addr().port == port, "client remote port")
+check(sv.local_addr().port == port, "server local port")
+check(sv.remote_addr().port == cl.local_addr().port, "server sees the client port")
+
+# ---- echo with odd offsets
+msg: list[u8] = pattern(37, 3)
+check_eq(cl.write(msg, 3, 31), 31, "write 31 bytes from offset 3")
+got: list[u8] = zeros(40)
+check_eq(sv.read_full(got, 5, 31), 31, "read_full 31 at offset 5")
+check(same(msg, 3, got, 5, 31), "bytes equal")
+check(int(got[4]) == 0 and int(got[36]) == 0, "bytes outside the range untouched")
+
+# ---- read timeout, then data after the timeout
+sv.set_read_deadline(60)
+one: list[u8] = zeros(8)
+t1: int = now_ms()
+check_eq(sv.read(one, 0, 8), -NET_E_TIMEOUT, "read times out")
+check(now_ms() - t1 >= 50, "read waited about 60 ms")
+sv.set_read_deadline(-1)
+check_eq(sv.try_read(one, 0, 8), -NET_E_WOULDBLOCK, "try_read with nothing is WOULDBLOCK")
+check_eq(cl.write_text("hello"), 5, "write_text")
+check_eq(sv.read(one, 0, 8), 5, "read gets 5 bytes")
+check(int(one[0]) == 104 and int(one[4]) == 111, "text bytes")
+
+# ---- 1 MiB through both directions
+big: list[u8] = pattern(1048576, 11)
+back: list[u8] = zeros(1048576)
+sent: int = 0
+rcvd: int = 0
+p: Poller = Poller()
+p.add(cl.fd, 1, READABLE | WRITABLE)
+p.add(sv.fd, 2, READABLE)
+tb: int = now_ms()
+while rcvd < 1048576:
+    n: int = p.wait(2000)
+    check(n > 0, "poller wait during transfer")
+    if n <= 0:
+        break
+    i: int = 0
+    while i < n:
+        tok: int = p.token(i)
+        ev: int = p.events(i)
+        if tok == 1 and (ev & EV_WRITE) != 0 and sent < 1048576:
+            w: int = cl.try_write(big, sent, 1048576 - sent)
+            if w > 0:
+                sent += w
+            if sent == 1048576:
+                p.modify(cl.fd, 0)
+        if tok == 2 and (ev & EV_READ) != 0:
+            r: int = sv.try_read(back, rcvd, 1048576 - rcvd)
+            if r > 0:
+                rcvd += r
+        i += 1
+check_eq(rcvd, 1048576, "1 MiB received")
+check(same(big, 0, back, 0, 1048576), "1 MiB identical")
+tm: int = now_ms() - tb
+print("1 MiB loopback transfer: " + str(tm) + " ms")
+
+# ---- blocking write of more than the socket buffers holds, drained by the peer afterwards
+cl.set_write_deadline(200)
+check_eq(sv.set_nodelay(True), 0, "set_nodelay")
+hog: list[u8] = zeros(16777216)
+wr: int = cl.write(hog, 0, 16777216)
+check_eq(wr, -NET_E_TIMEOUT, "write of 16 MiB with a silent peer times out")
+check(cl.count > 0 and cl.count < 16777216, "partial count is reported: " + str(cl.count))
+cl.set_write_deadline(-1)
+check_eq(cl.close(), 0, "close client")
+check_eq(cl.close(), -NET_E_CLOSED, "double close is CLOSED")
+# the server reads whatever was sent, then the end of stream
+total: int = 0
+sink: list[u8] = zeros(65536)
+while True:
+    sv.set_read_deadline(2000)
+    r2: int = sv.read(sink, 0, 65536)
+    if r2 <= 0:
+        check_eq(r2, 0, "server reads end of stream after the client closed")
+        break
+    total += r2
+check(total > 0, "server drained " + str(total) + " bytes")
+sv.close()
+
+# ---- shutdown_write gives the peer an end of stream while it can still send
+c2: Conn = dial("127.0.0.1:" + str(port), 3000)
+s2: Conn = ln.accept()
+check_eq(c2.err, 0, "second dial")
+check_eq(s2.err, 0, "second accept")
+check_eq(c2.write_text("abc"), 3, "c2 write")
+check_eq(c2.shutdown_write(), 0, "shutdown_write")
+b3: list[u8] = zeros(16)
+s2.set_read_deadline(2000)
+check_eq(s2.read_full(b3, 0, 3), 3, "s2 reads abc")
+check_eq(s2.read(b3, 0, 16), 0, "s2 sees end of stream")
+check_eq(s2.write_text("pong"), 4, "s2 can still send")
+c2.set_read_deadline(2000)
+check_eq(c2.read_full(b3, 0, 4), 4, "c2 reads pong")
+s2.close()
+check_eq(c2.read_full(b3, 0, 4), -NET_E_EOF, "read_full at end of stream is EOF after close")
+c2.close()
+
+# ---- refused connection: a port nobody listens on (the one just freed)
+ln.close()
+check_eq(ln.close(), -NET_E_CLOSED, "listener double close")
+t3: int = now_ms()
+rf: Conn = dial("127.0.0.1:" + str(port), 5000)
+check_eq(rf.err, -NET_E_REFUSED, "dial of a closed port is REFUSED, got " + err_name(rf.err))
+print("refused after " + str(now_ms() - t3) + " ms")
+
+# ---- bad addresses
+check_eq(dial("nonsense", 100).err, -NET_E_BADADDR, "dial without port")
+check_eq(dial("1.2.3.4:99999", 100).err, -NET_E_BADADDR, "dial with a bad port")
+check_eq(listen("127.0.0.1:x", 5).err, -NET_E_BADADDR, "listen with a bad port")
+
+# ---- resolve
+rl: Resolved = resolve("localhost")
+check(rl.err == 0 and len(rl.ips) > 0, "resolve localhost")
+check(rl.err == 0 and rl.ips[0].is_loopback(), "localhost is loopback")
+check_eq(resolve("::1").err, 0, "resolve literal v6")
+check(resolve("no-such-host.invalid").err < 0, "resolve of an invalid name fails")
+
+# ---- UDP
+u1: PacketConn = listen_packet("127.0.0.1:0")
+check_eq(u1.err, 0, "udp listen " + err_name(u1.err))
+uport: int = u1.local_addr().port
+u2: PacketConn = dial_udp("127.0.0.1:" + str(uport))
+check_eq(u2.err, 0, "udp dial")
+d: list[u8] = pattern(100, 5)
+check_eq(u2.write(d, 0, 100), 100, "udp write")
+u1.set_read_deadline(2000)
+rb: list[u8] = zeros(200)
+check_eq(u1.recv_from(rb, 10, 150), 100, "udp recv_from")
+check(same(d, 0, rb, 10, 100), "udp payload")
+check_eq(u1.from_addr.port, u2.local_addr().port, "udp sender port")
+check_eq(u1.send_to(d, 0, 10, u1.from_addr), 10, "udp send_to the sender")
+u2.set_read_deadline(2000)
+check_eq(u2.read(rb, 0, 200), 10, "udp read reply")
+check_eq(u1.send_to(d, 0, 0, u1.from_addr), 0, "empty datagram")
+check_eq(u2.read(rb, 0, 200), 0, "empty datagram arrives")
+check_eq(u2.write(d, 0, 100), 100, "second datagram")
+check_eq(u1.recv_from(rb, 0, 40), 40, "datagram cut to the buffer")
+u1.set_read_deadline(40)
+check_eq(u1.recv_from(rb, 0, 40), -NET_E_TIMEOUT, "udp read times out")
+u1.close()
+u2.close()
+
+# ---- IPv6 loopback when the system has it
+l6: Listener = listen("[::1]:0", 4)
+if l6.err == 0:
+    c6: Conn = dial("[::1]:" + str(l6.addr().port), 3000)
+    check_eq(c6.err, 0, "ipv6 dial")
+    s6: Conn = l6.accept()
+    check_eq(s6.err, 0, "ipv6 accept")
+    check(s6.remote_addr().ip.text() == "::1", "ipv6 remote addr " + s6.remote_addr().text())
+    c6.close()
+    s6.close()
+    l6.close()
+else:
+    print("SKIP ipv6 loopback: " + err_name(l6.err))
+
+# ---- wildcard listener reachable on loopback
+lw: Listener = listen(":0", 4)
+check_eq(lw.err, 0, "wildcard listen " + err_name(lw.err))
+cw: Conn = dial("127.0.0.1:" + str(lw.addr().port), 3000)
+check_eq(cw.err, 0, "wildcard reachable over IPv4 " + err_name(cw.err))
+sw: Conn = lw.accept()
+check_eq(sw.err, 0, "wildcard accept")
+cw.close()
+sw.close()
+lw.close()
+finish("test_sockets")
