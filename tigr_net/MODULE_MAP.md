@@ -2,6 +2,7 @@
 
 Import names: `tigr_net` (package), `tigr_net_sys` (the system-layer selector).
 Dependencies: none (the compiler's built-in `mem` and `time` only).
+Paths are from the repository root. User documentation: [docs/](docs/README.md).
 
 | Capability | Public API | Source |
 | --- | --- | --- |
