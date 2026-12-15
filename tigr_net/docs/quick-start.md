@@ -3,7 +3,7 @@
 ## Install and build
 
 ```sh
-daomai install tigr-net
+daomai install tigr_net
 daomai build app.tg -o app.exe
 ```
 

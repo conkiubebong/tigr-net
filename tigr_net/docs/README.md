@@ -1,4 +1,4 @@
-# tigr-net documentation
+# tigr_net documentation
 
 Start with the [quick start](quick-start.md).
 
@@ -15,6 +15,6 @@ Start with the [quick start](quick-start.md).
 | [Network interfaces](interfaces.md) | interfaces and their addresses |
 | [Platforms](platforms.md) | choosing Windows or Linux, differences, limits |
 | [Errors and troubleshooting](errors.md) | error codes, common problems |
-| [Developing tigr-net](developers.md) | design, tests, performance, origin |
+| [Developing tigr_net](developers.md) | design, tests, performance, origin |
 
 The [module map](../MODULE_MAP.md) lists each source file and its public names.

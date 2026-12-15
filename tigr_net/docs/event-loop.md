@@ -1,6 +1,6 @@
 # Event loops
 
-tigr-net uses no threads for its sockets. Every socket is non-blocking; a "blocking" call polls until its deadline. To serve many sockets, use a `Poller`.
+tigr_net uses no threads for its sockets. Every socket is non-blocking; a "blocking" call polls until its deadline. To serve many sockets, use a `Poller`.
 
 ## Poller
 

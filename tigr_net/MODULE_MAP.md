@@ -1,4 +1,4 @@
-# tigr-net module map
+# tigr_net module map
 
 Import names: `tigr_net` (package), `tigr_net_sys` (the system-layer selector).
 Dependencies: none (the compiler's built-in `mem` and `time` only).

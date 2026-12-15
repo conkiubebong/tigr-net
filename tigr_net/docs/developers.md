@@ -1,4 +1,4 @@
-# Developing tigr-net
+# Developing tigr_net
 
 ## Design
 
@@ -56,10 +56,10 @@ Recorded with DaoMai 0.2.4, one machine, loopback, 64 KiB chunks:
 
 Version 0.2.0 only added names to 0.1. A program with its own `tigr_net_sys.tg` containing `from tigr_net.linux.sys import *` keeps working. The `Poller` limit of 255 sockets from 0.1 is gone. `now_us` and `sleep_ms` came in 0.2.1.
 
-Modules checked against 0.2 as needing no change: `tigr-dns`, `tigr-websocket`, `tigr-http`, `tigr-task` and `tigr-proxy`.
+Modules checked against 0.2 as needing no change: `tigr_dns`, `tigr_websocket`, `tigr_http`, `tigr_task` and `tigr_proxy`.
 
 ## Origin
 
 The address model and text rules are a port of Go `net/netip`, `net.SplitHostPort` and `net.JoinHostPort` (BSD-3-Clause, [`LICENSE-UPSTREAM`](../LICENSE-UPSTREAM)). The socket and readiness design draws on Rust `std::net`, `socket2` and `mio`; no code of those crates is copied. The interface listing follows Go `net.Interfaces`; the Rust crates `if-addrs` and `netdev` were read for the field set. The option surface follows `socket2` and Go `net.ListenConfig.Control`.
 
-tigr-net itself is MIT or Apache-2.0 ([`LICENSE-MIT`](../LICENSE-MIT), [`LICENSE-APACHE`](../LICENSE-APACHE)).
+tigr_net itself is MIT or Apache-2.0 ([`LICENSE-MIT`](../LICENSE-MIT), [`LICENSE-APACHE`](../LICENSE-APACHE)).

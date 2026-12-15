@@ -1,11 +1,11 @@
-# tigr-net
+# tigr_net
 
 Networking for Tigr on Windows x64 and Linux x64: IP, CIDR and socket address types, TCP, UDP, Unix domain and raw sockets, socket options, multicast, interface listing and a poll based readiness loop. No dependencies.
 
 ## Install
 
 ```sh
-daomai install tigr-net
+daomai install tigr_net
 ```
 
 ## Quick start

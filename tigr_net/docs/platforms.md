@@ -22,7 +22,7 @@ Then build with `daomai build app.tg --target=linux -o app`.
 
 To build one project for both systems, keep the two one-line files in two folders and pass the right one with `--path`. [`tests/select_linux`](../../tests/select_linux/tigr_net_sys.tg) in the repository is a working example (tests are not part of the installed package).
 
-A library built on tigr-net should only `import tigr_net`; then it stays portable and the final program chooses. `platform()` returns `"windows"` or `"linux"`, and `os_error()` the raw errno or WSA number of the last failure.
+A library built on tigr_net should only `import tigr_net`; then it stays portable and the final program chooses. `platform()` returns `"windows"` or `"linux"`, and `os_error()` the raw errno or WSA number of the last failure.
 
 ## Differences on Windows
 

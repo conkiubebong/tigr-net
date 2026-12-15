@@ -1,4 +1,4 @@
-# Runs every test of tigr-net from a clean checkout.
+# Runs every test of tigr_net from a clean checkout.
 #   powershell -NoProfile -ExecutionPolicy Bypass -File tests\run_tests.ps1 [-Daomai PATH] [-NoLinux]
 # 1. tests/test_golden.tg   address parsing and formatting against Go net/netip golden vectors (daomai run)
 # 2. tests/test_sockets.tg  real loopback sockets on ports the system picks (Windows native build)

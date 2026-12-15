@@ -1,4 +1,4 @@
-# Runs the privileged tests of tigr-net (raw sockets, SO_BINDTODEVICE, multicast, ICMP sockets)
+# Runs the privileged tests of tigr_net (raw sockets, SO_BINDTODEVICE, multicast, ICMP sockets)
 # inside two Linux network namespaces in WSL Debian, as root. Nothing leaves the machine.
 #   powershell -NoProfile -ExecutionPolicy Bypass -File tests\run_privileged.ps1 [-Daomai PATH] [-Distro Debian]
 param([string]$Daomai = $(if ($env:DAOMAI) { $env:DAOMAI } else { 'daomai' }), [string]$Distro = 'Debian')
