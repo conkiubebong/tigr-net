@@ -1,4 +1,4 @@
-# tigr-net 0.2 features on real sockets: options, SockOpts, Unix domain sockets, interface
+# tigr_net 0.2 features on real sockets: options, SockOpts, Unix domain sockets, interface
 # listing, a Poller with more than 255 sockets, non-blocking dial and lookups.
 # Needs no privilege. The privileged parts (raw sockets, SO_BINDTODEVICE, multicast between
 # namespaces) are in tests/test_privileged.tg. Native build only, see tests/run_tests.ps1.
@@ -128,7 +128,7 @@ while k < 8:
 check(listen_unix(long, 4).err < 0, "a name longer than sun_path is rejected")
 
 if IS_LINUX:
-    ab: str = "@tigr-net-abstract-" + str(now_ms())
+    ab: str = "@tigr_net-abstract-" + str(now_ms())
     al: Listener = listen_unix(ab, 4)
     check_eq(al.err, 0, "abstract listen " + err_name(al.err))
     check_str(al.addr_path(), ab, "abstract name round trip")

@@ -1,6 +1,10 @@
 {
   "name": "tigr_net",
   "description": "Portable IP, CIDR and socket address types, TCP and UDP sockets, Conn and Listener, and a poll based readiness loop for Windows and Linux.",
+  "summary": "IP, CIDR and socket address types, TCP, UDP, Unix domain and raw sockets, multicast, interface listing and a poll-based readiness loop for Windows and Linux.",
+  "domain": "networking",
+  "use_when": "Use it for portable TCP/UDP socket I/O on Windows and Linux; use tigr_winsock only for Windows-only IPv4 TCP and ADB transport.",
+  "keywords": ["socket", "tcp", "udp", "ip", "cidr", "unix socket", "poll", "multicast", "listener"],
   "latest": "v0.3.0",
   "versions": {
     "v0.1.0": {

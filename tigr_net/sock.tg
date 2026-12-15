@@ -987,7 +987,7 @@ def dial_begin(to: SockAddr, o: SockOpts) -> Conn:
 def dial_ips(ips: list[IpAddr], port: int, timeout_ms: int, o: SockOpts) -> Conn:
     """Connect to a port of the first address in `ips` that accepts, sharing timeout_ms
     (< 0: no limit). This is the entry point for a resolver that is not the system's: look
-    the name up with tigr-dns (or any source), then dial the addresses."""
+    the name up with tigr_dns (or any source), then dial the addresses."""
     dl: int = deadline_after(timeout_ms)
     last: int = -NET_E_NOHOST
     i: int = 0
@@ -1368,7 +1368,7 @@ class Poller:
     def add(self, fd: int, token: int, interest: int) -> int:
         """Register fd with a token and interest (READABLE, WRITABLE or both): 0, or
         -NET_E_INVAL when it is registered already. There is no limit on the number of sockets
-        (the old 255 limit of tigr-net 0.1 is gone); the lookup of a descriptor is linear, so
+        (the old 255 limit of tigr_net 0.1 is gone); the lookup of a descriptor is linear, so
         for tens of thousands of sockets keep one Poller per few thousand."""
         if fd < 0 or self._index(fd) >= 0:
             return -NET_E_INVAL
@@ -1619,7 +1619,7 @@ def interface_addrs() -> list[Prefix]:
 
 # ------------------------------------------------------ non-blocking lookups ---
 
-# Names a program (or tigr-dns) has resolved by other means; resolve() and resolve_start()
+# Names a program (or tigr_dns) has resolved by other means; resolve() and resolve_start()
 # consult them before the system resolver. One entry per address.
 _HOST_NAMES: list[str] = []
 _HOST_IPS: list[IpAddr] = []
@@ -1627,7 +1627,7 @@ _HOST_IPS: list[IpAddr] = []
 def hosts_set(host: str, ips: list[IpAddr]) -> None:
     """Make `host` resolve to `ips` in this process (replacing earlier entries). An empty list
     removes it. This is the hook for a custom resolver: a program resolves names with
-    tigr-dns (non-blocking, over `PacketConn` and a `Poller`), stores the answer here, and
+    tigr_dns (non-blocking, over `PacketConn` and a `Poller`), stores the answer here, and
     dial("host:port") / resolve("host") then use it without calling the blocking system
     resolver. For one-off connections, dial_ips() takes the addresses directly."""
     i: int = 0
