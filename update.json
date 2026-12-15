@@ -4,8 +4,18 @@
   "summary": "IP, CIDR and socket address types, TCP, UDP, Unix domain and raw sockets, multicast, interface listing and a poll-based readiness loop for Windows and Linux.",
   "domain": "networking",
   "use_when": "Use it for portable TCP/UDP socket I/O on Windows and Linux; use tigr_winsock only for Windows-only IPv4 TCP and ADB transport.",
-  "keywords": ["socket", "tcp", "udp", "ip", "cidr", "unix socket", "poll", "multicast", "listener"],
-  "latest": "v0.3.0",
+  "keywords": [
+    "socket",
+    "tcp",
+    "udp",
+    "ip",
+    "cidr",
+    "unix socket",
+    "poll",
+    "multicast",
+    "listener"
+  ],
+  "latest": "v0.3.1",
   "versions": {
     "v0.1.0": {
       "url": "https://github.com/conkiubebong/tigr-net/releases/download/v0.1.0/tigr-net-v0.1.0.zip",
@@ -34,6 +44,12 @@
     "v0.3.0": {
       "url": "https://github.com/conkiubebong/tigr_net/releases/download/v0.3.0/tigr_net-v0.3.0.zip",
       "sha256": "423243bb8e8c08b84084482d9665fd2015a0d8af6a84c3fdf0e4835b3cc43881",
+      "date": "2026-12-15",
+      "dependencies": {}
+    },
+    "v0.3.1": {
+      "url": "https://github.com/conkiubebong/tigr_net/releases/download/v0.3.1/tigr_net-v0.3.1.zip",
+      "sha256": "46d34155bc026abfe2b9e55e291cac94d38942b1510cd149029aa5d020f829ef",
       "date": "2026-12-15",
       "dependencies": {}
     }
