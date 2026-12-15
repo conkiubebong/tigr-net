@@ -1087,6 +1087,28 @@ def listen(addr: str, backlog: int) -> Listener:
     the default behaviour."""
     return listen_opts(addr, backlog, SockOpts())
 
+def listen_numeric(addr: str, backlog: int) -> Listener:
+    """Listener fast path for servers whose bind address is numeric or wildcard.
+    It avoids resolver-owned address lists in the native SSA backend."""
+    hp: HostPort = _split(addr)
+    port: int = parse_port(hp.port)
+    ip: IpAddr = ip_unspecified_v6()
+    if hp.host != "":
+        ip = parse_ip(hp.host)
+        if not ip.is_valid():
+            return Listener(-1, -NET_E_BADADDR)
+    to: SockAddr = SockAddr(ip, port)
+    fd: int = _open_bound(to, SYS_STREAM, SockOpts())
+    if fd < 0 and ip.fam == 6 and ip.is_unspecified():
+        fd = _open_bound(SockAddr(ip_unspecified_v4(), port), SYS_STREAM, SockOpts())
+    if fd < 0:
+        return Listener(-1, fd)
+    r: int = sys_listen(fd, backlog)
+    if r < 0:
+        sys_close(fd)
+        return Listener(-1, r)
+    return Listener(fd, 0)
+
 def listen_packet_opts(addr: str, o: SockOpts) -> PacketConn:
     """listen_packet() with socket options applied before bind."""
     to: SockAddr = _bind_target(addr)
