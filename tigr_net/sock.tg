@@ -1380,6 +1380,7 @@ class Poller:
     fds: list[int]
     toks: list[int]
     want: list[int]
+    rev: list[int]
     rt: list[int]
     re: list[int]
 
@@ -1387,6 +1388,7 @@ class Poller:
         self.fds = []
         self.toks = []
         self.want = []
+        self.rev = []
         self.rt = []
         self.re = []
 
@@ -1436,20 +1438,21 @@ class Poller:
     def wait(self, timeout_ms: int) -> int:
         """Wait for events (timeout_ms < 0: forever). The number of ready sockets, 0 on
         timeout, or -code; read them with token(i) / events(i)."""
-        self.rt = []
-        self.re = []
+        self.rt.clear()
+        self.re.clear()
         n: int = len(self.fds)
-        rev: list[int] = []
+        while len(self.rev) < n:
+            self.rev.append(0)
         i: int = 0
         while i < n:
-            rev.append(0)
+            self.rev[i] = 0
             i += 1
-        r: int = sys_poll(self.fds, self.want, rev, n, timeout_ms)
+        r: int = sys_poll(self.fds, self.want, self.rev, n, timeout_ms)
         if r <= 0:
             return r
         i = 0
         while i < n:
-            e: int = rev[i]
+            e: int = self.rev[i]
             if e != 0:
                 if (e & (SYS_EV_ERROR | SYS_EV_HUP)) != 0 and (self.want[i] & SYS_EV_READ) != 0:
                     e = e | SYS_EV_READ
