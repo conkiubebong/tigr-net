@@ -175,6 +175,14 @@ class Resolved:
         self.ips = ips
         self.err = err
 
+    def copy(self) -> Resolved:
+        out: list[IpAddr] = []
+        i: int = 0
+        while i < len(self.ips):
+            out.append(self.ips[i].copy())
+            i += 1
+        return Resolved(out, self.err)
+
 def resolve(host: str) -> Resolved:
     """Addresses of a host name or literal. A literal IP is returned as is without asking the
     system, and a name stored with hosts_set is answered from there. Otherwise this is the
@@ -1000,7 +1008,9 @@ def dial_ips(ips: list[IpAddr], port: int, timeout_ms: int, o: SockOpts) -> Conn
             per = left // (len(ips) - i)
             if per < 1:
                 per = 1
-        c: Conn = dial_sockaddr_opts(SockAddr(ips[i], port), per, o)
+        ip: IpAddr = ips[i].copy()
+        target: SockAddr = SockAddr(ip, port)
+        c: Conn = dial_sockaddr_opts(target, per, o)
         if c.err == 0:
             return c
         last = c.err
@@ -1042,7 +1052,8 @@ def _bind_target(addr: str) -> SockAddr:
     rs: Resolved = resolve(hp.host)
     if rs.err < 0 or len(rs.ips) == 0:
         return sockaddr_invalid()
-    return SockAddr(rs.ips[0], port)
+    ip: IpAddr = rs.ips[0].copy()
+    return SockAddr(ip, port)
 
 def _open_bound(to: SockAddr, kind: int, o: SockOpts) -> int:
     """A socket of the right family bound to `to`: fd or -code. A wildcard IPv6 address is made
@@ -1099,7 +1110,7 @@ def listen_numeric(addr: str, backlog: int) -> Listener:
         ip = parse_ip(hp.host)
         if not ip.is_valid():
             return Listener(-1, -NET_E_BADADDR)
-    to: SockAddr = SockAddr(ip, port)
+    to: SockAddr = SockAddr(ip.copy(), port)
     fd: int = _open_bound(to, SYS_STREAM, SockOpts())
     if fd < 0 and ip.fam == 6 and ip.is_unspecified():
         fd = _open_bound(SockAddr(ip_unspecified_v4(), port), SYS_STREAM, SockOpts())
@@ -1333,7 +1344,8 @@ def dial_udp(addr: str) -> PacketConn:
     rs: Resolved = resolve(host)
     if rs.err < 0:
         return PacketConn(-1, rs.err)
-    to: SockAddr = SockAddr(rs.ips[0], parse_port(hp.port))
+    ip: IpAddr = rs.ips[0].copy()
+    to: SockAddr = SockAddr(ip, parse_port(hp.port))
     sa: list[u8] = sa_encode(to)
     fam: int = 4
     if to.ip.fam == 6:
@@ -1478,6 +1490,20 @@ class Iface:
         self.hw = []
         self.addrs = []
 
+    def copy(self) -> Iface:
+        out: Iface = Iface()
+        out.index = self.index
+        out.name = self.name
+        out.mtu = self.mtu
+        out.flags = self.flags
+        out.hw = self.hw.copy()
+        i: int = 0
+        while i < len(self.addrs):
+            p: Prefix = self.addrs[i].copy()
+            out.addrs.append(p)
+            i += 1
+        return out
+
     def is_up(self) -> bool:
         return (self.flags & SYS_IF_UP) != 0
 
@@ -1592,7 +1618,8 @@ def interfaces() -> list[Iface]:
             ip: IpAddr = ip_from_octets(o)
             if rec[at] == 6 and rec[at + 18] != 0:
                 ip = ip.with_zone(str(rec[at + 18]))
-            f.addrs.append(prefix_from(ip, rec[at + 17]))
+            pfx: Prefix = prefix_from(ip.copy(), rec[at + 17])
+            f.addrs.append(pfx)
             at += 19
             j += 1
         out.append(f)
@@ -1600,10 +1627,11 @@ def interfaces() -> list[Iface]:
     # order by index (insertion sort; interface lists are short)
     i: int = 1
     while i < len(out):
-        cur: Iface = out[i]
+        cur: Iface = out[i].copy()
         m: int = i - 1
         while m >= 0 and out[m].index > cur.index:
-            out[m + 1] = out[m]
+            shifted: Iface = out[m].copy()
+            out[m + 1] = shifted
             m -= 1
         out[m + 1] = cur
         i += 1
@@ -1615,7 +1643,7 @@ def interface_by_name(name: str) -> Iface:
     i: int = 0
     while i < len(ifs):
         if ifs[i].name == name:
-            return ifs[i]
+            return ifs[i].copy()
         i += 1
     return Iface()
 
@@ -1624,7 +1652,7 @@ def interface_by_index(index: int) -> Iface:
     i: int = 0
     while i < len(ifs):
         if ifs[i].index == index:
-            return ifs[i]
+            return ifs[i].copy()
         i += 1
     return Iface()
 
@@ -1636,7 +1664,8 @@ def interface_addrs() -> list[Prefix]:
     while i < len(ifs):
         j: int = 0
         while j < len(ifs[i].addrs):
-            out.append(ifs[i].addrs[j])
+            p: Prefix = ifs[i].addrs[j].copy()
+            out.append(p)
             j += 1
         i += 1
     return out
@@ -1659,7 +1688,8 @@ def hosts_set(host: str, ips: list[IpAddr]) -> None:
         if _HOST_NAMES[i] == host:
             last: int = len(_HOST_NAMES) - 1
             _HOST_NAMES[i] = _HOST_NAMES[last]
-            _HOST_IPS[i] = _HOST_IPS[last]
+            moved_ip: IpAddr = _HOST_IPS[last].copy()
+            _HOST_IPS[i] = moved_ip
             _HOST_NAMES.pop()
             _HOST_IPS.pop()
         else:
@@ -1667,7 +1697,7 @@ def hosts_set(host: str, ips: list[IpAddr]) -> None:
     j: int = 0
     while j < len(ips):
         _HOST_NAMES.append(host)
-        _HOST_IPS.append(ips[j])
+        _HOST_IPS.append(ips[j].copy())
         j += 1
 
 def hosts_get(host: str) -> list[IpAddr]:
@@ -1676,7 +1706,7 @@ def hosts_get(host: str) -> list[IpAddr]:
     i: int = 0
     while i < len(_HOST_NAMES):
         if _HOST_NAMES[i] == host:
-            out.append(_HOST_IPS[i])
+            out.append(_HOST_IPS[i].copy())
         i += 1
     return out
 
@@ -1731,7 +1761,7 @@ class ResolveJob:
 
     def result(self) -> Resolved:
         """The addresses once poll() returned 1 (the empty Resolved with an error before)."""
-        return self.res
+        return self.res.copy()
 
     def cancel(self) -> None:
         if self.handle > 0:
