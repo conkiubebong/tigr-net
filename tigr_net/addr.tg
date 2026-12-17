@@ -21,6 +21,15 @@ class IpAddr:
         self.b = b
         self.zone = zone
 
+    def copy(self) -> IpAddr:
+        """Return an owning copy safe to return from a borrowed receiver."""
+        out: list[int] = []
+        i: int = 0
+        while i < len(self.b):
+            out.append(self.b[i])
+            i += 1
+        return IpAddr(self.fam, out, self.zone)
+
     def is_valid(self) -> bool:
         return self.fam != 0
 
@@ -52,7 +61,7 @@ class IpAddr:
         """The IPv4 address of a ::ffff:a.b.c.d value; any other address unchanged."""
         if self.is_4in6():
             return IpAddr(4, [self.b[12], self.b[13], self.b[14], self.b[15]], "")
-        return self
+        return self.copy()
 
     def group(self, i: int) -> int:
         """The i-th 16-bit group (0..7) of an IPv6 address."""
@@ -83,8 +92,8 @@ class IpAddr:
 
     def with_zone(self, zone: str) -> IpAddr:
         if self.fam != 6:
-            return self
-        return IpAddr(6, self.b, zone)
+            return self.copy()
+        return IpAddr(6, self.b.copy(), zone)
 
     def is_unspecified(self) -> bool:
         if self.fam == 0 or self.zone != "":
@@ -184,7 +193,7 @@ class IpAddr:
     def next(self) -> IpAddr:
         """The next address, or the invalid address after the last one."""
         if self.fam == 0:
-            return self
+            return self.copy()
         nb: list[int] = []
         i: int = 0
         while i < len(self.b):
@@ -202,7 +211,7 @@ class IpAddr:
     def prev(self) -> IpAddr:
         """The previous address, or the invalid address before the first one."""
         if self.fam == 0:
-            return self
+            return self.copy()
         nb: list[int] = []
         i: int = 0
         while i < len(self.b):
@@ -497,7 +506,8 @@ def parse_ip_ex(text: str) -> IpParse:
 
 def parse_ip(text: str) -> IpAddr:
     """The address in `text`, or the invalid address (`is_valid()` False)."""
-    return parse_ip_ex(text).ip
+    r: IpParse = parse_ip_ex(text)
+    return r.ip.copy()
 
 # ------------------------------------------------------------------- prefixes ---
 
@@ -509,6 +519,9 @@ class Prefix:
     def __init__(self, ip: IpAddr, bits: int) -> None:
         self.ip = ip
         self.bits = bits
+
+    def copy(self) -> Prefix:
+        return Prefix(self.ip.copy(), self.bits)
 
     def is_valid(self) -> bool:
         return self.bits >= 0
@@ -557,7 +570,9 @@ class Prefix:
         return a.equals(b)
 
     def compare(self, o: Prefix) -> int:
-        c: int = self.masked().ip.compare(o.masked().ip)
+        a: Prefix = self.masked()
+        b: Prefix = o.masked()
+        c: int = a.ip.compare(b.ip)
         if c != 0:
             return c
         if self.bits < o.bits:
@@ -595,8 +610,8 @@ def prefix_from(ip: IpAddr, bits: int) -> Prefix:
     """A prefix keeping the host bits of `ip` (like netip.PrefixFrom); bits out of range for the
     address make it invalid."""
     if ip.fam == 0 or bits < 0 or bits > ip.bit_len():
-        return Prefix(IpAddr(ip.fam, ip.b, ""), -1)
-    return Prefix(IpAddr(ip.fam, ip.b, ""), bits)
+        return Prefix(IpAddr(ip.fam, ip.b.copy(), ""), -1)
+    return Prefix(IpAddr(ip.fam, ip.b.copy(), ""), bits)
 
 def ip_prefix(ip: IpAddr, bits: int) -> Prefix:
     """Like netip.Addr.Prefix: keep only the top `bits` bits; invalid if bits is out of range."""
@@ -654,7 +669,8 @@ def parse_prefix_ex(text: str) -> PrefixParse:
 
 def parse_prefix(text: str) -> Prefix:
     """The prefix in `text`, or an invalid prefix (`is_valid()` False)."""
-    return parse_prefix_ex(text).prefix
+    r: PrefixParse = parse_prefix_ex(text)
+    return r.prefix.copy()
 
 # ------------------------------------------------------------ socket addresses ---
 
@@ -666,6 +682,9 @@ class SockAddr:
     def __init__(self, ip: IpAddr, port: int) -> None:
         self.ip = ip
         self.port = port
+
+    def copy(self) -> SockAddr:
+        return SockAddr(self.ip.copy(), self.port)
 
     def is_valid(self) -> bool:
         return self.ip.fam != 0
@@ -755,11 +774,13 @@ def parse_sockaddr_ex(text: str) -> SockAddrParse:
         return _sfail("invalid ip:port \"" + text + "\", square brackets can only be used with IPv6 addresses")
     if (not v6) and r.ip.fam == 6:
         return _sfail("invalid ip:port \"" + text + "\", IPv6 addresses must be surrounded by square brackets")
-    return SockAddrParse(SockAddr(r.ip, p), "")
+    ip: IpAddr = r.ip.copy()
+    return SockAddrParse(SockAddr(ip, p), "")
 
 def parse_sockaddr(text: str) -> SockAddr:
     """The socket address in `text`, or the invalid one (`is_valid()` False)."""
-    return parse_sockaddr_ex(text).addr
+    r: SockAddrParse = parse_sockaddr_ex(text)
+    return r.addr.copy()
 
 class HostPort:
     """Result of split_host_port: `err` empty on success."""
