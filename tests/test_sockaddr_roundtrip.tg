@@ -1,0 +1,17 @@
+"""Regression for IPv4 sockaddr decode ownership and round-trip semantics."""
+
+from tigr_net import SockAddr, parse_ip, sa_encode, sa_decode, ip_text
+
+
+def check(ok: bool, message: str) -> None:
+    if not ok:
+        raise Exception(message)
+
+
+original: SockAddr = SockAddr(parse_ip("192.0.2.17"), 443)
+wire: list[u8] = sa_encode(original)
+decoded: SockAddr = sa_decode(wire)
+check(decoded.is_valid(), "decoded sockaddr should be valid")
+check(ip_text(decoded.ip) == "192.0.2.17", "decoded IPv4 address")
+check(decoded.port == 443, "decoded IPv4 port")
+print("sockaddr roundtrip passed")

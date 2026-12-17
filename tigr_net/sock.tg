@@ -98,7 +98,9 @@ def sa_decode(sa: list[u8]) -> SockAddr:
     fam: int = get_u16_le(sa, 0)
     port: int = get_u16_be(sa, 2)
     if fam == SYS_AF_INET:
-        return SockAddr(ip_from_octets([int(sa[4]), int(sa[5]), int(sa[6]), int(sa[7])]), port)
+        octets: list[int] = [int(sa[4]), int(sa[5]), int(sa[6]), int(sa[7])]
+        ip4: IpAddr = ip_from_octets(octets)
+        return SockAddr(ip4, port)
     if fam == SYS_AF_INET6 and len(sa) >= SYS_SA_V6:
         o: list[int] = []
         i: int = 0
