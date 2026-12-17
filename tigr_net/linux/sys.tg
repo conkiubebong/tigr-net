@@ -1,7 +1,8 @@
 # tigr_net/linux/sys.tg - the Linux x86-64 system layer of tigr_net: glibc socket calls through
 # `@extern("C", dll="libc.so.6")`. Every extern takes plain ints (addresses of native memory)
 # because that is what the Linux back end passes reliably; `mem.read_*` / `mem.write_*` move
-# bytes between the caller's `list[u8]` and one native scratch block. Single threaded.
+# bytes between the caller's `list[u8]` and one native scratch block. The native
+# scratch/state block is thread-local on Linux.
 #
 # tigr_net_sys (the module sock.tg imports) re-exports exactly this surface; a Linux program
 # selects it with a one-line file `tigr_net_sys.tg` next to the program:
@@ -84,7 +85,8 @@ _SCRATCH: int = 4096 + 65536
 # _ST[0] initialised, [1] scratch block address, [2] last OS error, [3] length of the last
 # returned sockaddr, [4] pollfd capacity, [5] pollfd array address, [6]/[7] level/name of the
 # last mapped option
-_ST: list[int] = [0, 0, 0, 0, 0, 0, 0, 0]
+_TLS: list[int] = [0, 0]   # [0] ready, [1] pthread_key_t storage
+_STATE_BYTES: int = 64
 @extern("C", dll="libc.so.6", name="socket")
 def _l_socket(af: i32, kind: i32, proto: i32) -> i32:
     pass
@@ -173,6 +175,18 @@ def _l_unlink(path: int) -> i32:
 def _l_free(p: int) -> None:
     pass
 
+@extern("C", dll="libc.so.6", name="pthread_key_create")
+def _l_pthread_key_create(key: int, dtor: int) -> i32:
+    pass
+
+@extern("C", dll="libc.so.6", name="pthread_getspecific")
+def _l_pthread_getspecific(key: i32) -> int:
+    pass
+
+@extern("C", dll="libc.so.6", name="pthread_setspecific")
+def _l_pthread_setspecific(key: i32, value: int) -> i32:
+    pass
+
 @extern("C", dll="libc.so.6", name="ioctl")
 def _l_ioctl(fd: i32, req: int, arg: int) -> i32:
     pass
@@ -207,18 +221,54 @@ def _l_freeaddrinfo(ai: int) -> None:
 
 # ----------------------------------------------------------------- basics ---
 
+def _tls_init() -> None:
+    if _TLS[0] != 0:
+        return
+    _TLS[1] = _l_calloc(1, 8)
+    if _TLS[1] == 0 or _l_pthread_key_create(_TLS[1], 0) != 0:
+        _TLS[1] = 0
+        return
+    _TLS[0] = 1
+
+def _state() -> int:
+    """Return this pthread's native state block, creating it lazily."""
+    if _TLS[0] == 0:
+        _tls_init()
+    if _TLS[0] == 0:
+        return 0
+    key: int = mem.read_i32(_TLS[1])
+    p: int = _l_pthread_getspecific(i32(key))
+    if p == 0:
+        p = _l_calloc(1, _STATE_BYTES)
+        if p != 0:
+            _l_pthread_setspecific(i32(key), p)
+    return p
+
+def _st_get(i: int) -> int:
+    p: int = _state()
+    if p == 0:
+        return 0
+    return mem.read_i64(p + i * 8)
+
+def _st_set(i: int, v: int) -> None:
+    p: int = _state()
+    if p != 0:
+        mem.write_i64(p + i * 8, v)
+
 def _s() -> int:
-    """The scratch block (allocated on first use)."""
-    if _ST[1] == 0:
-        _ST[1] = _l_calloc(1, _SCRATCH)
-    return _ST[1]
+    """This pthread's native scratch block (allocated on first use)."""
+    p: int = _st_get(1)
+    if p == 0:
+        p = _l_calloc(1, _SCRATCH)
+        _st_set(1, p)
+    return p
 
 def _errno() -> int:
     return mem.read_i32(_l_errno_location())
 
 def _map_errno(e: int) -> int:
     """Portable code (positive) of a Linux errno."""
-    _ST[2] = e
+    _st_set(2, e)
     if e == 11 or e == 115 or e == 114:     # EAGAIN, EINPROGRESS, EALREADY
         return NET_E_WOULDBLOCK
     if e == 4:
@@ -269,11 +319,12 @@ def _fail() -> int:
 
 def sys_os_error() -> int:
     """The raw errno of the last failed call."""
-    return _ST[2]
+    return _st_get(2)
 
 def sys_init() -> int:
+    _tls_init()
     _s()
-    _ST[0] = 1
+    _st_set(0, 1)
     return 0
 
 def sys_sleep(ms: int) -> None:
@@ -352,7 +403,7 @@ def _get_sa(sa: list[u8], at: int, n: int) -> None:
     ln: int = mem.read_u32(s + _O_LEN)
     if ln > n:
         ln = n
-    _ST[3] = ln
+    _st_set(3, ln)
     i: int = 0
     while i < ln and i < len(sa):
         sa[i] = u8(mem.read_u8(s + at + i))
@@ -360,7 +411,7 @@ def _get_sa(sa: list[u8], at: int, n: int) -> None:
 
 def sys_last_salen() -> int:
     """Length in bytes of the sockaddr the last accept / recvfrom / local / peer returned."""
-    return _ST[3]
+    return _st_get(3)
 
 def sys_connect(fd: int, sa: list[u8]) -> int:
     """0 connected, 1 in progress (wait with sys_connect_wait), or -code."""
@@ -553,8 +604,8 @@ def _opt_map(opt: int) -> int:
         name = 11
     else:
         return -NET_E_INVAL
-    _ST[6] = level
-    _ST[7] = name
+    _st_set(6, level)
+    _st_set(7, name)
     return 0
 
 def sys_set_opt(fd: int, opt: int, value: int) -> int:
@@ -564,7 +615,7 @@ def sys_set_opt(fd: int, opt: int, value: int) -> int:
         return m
     s: int = _s()
     mem.write_i32(s + _O_LEN + 8, value)
-    if int(_l_setsockopt(i32(fd), i32(_ST[6]), i32(_ST[7]), s + _O_LEN + 8, u32(4))) != 0:
+    if int(_l_setsockopt(i32(fd), i32(_st_get(6)), i32(_st_get(7)), s + _O_LEN + 8, u32(4))) != 0:
         return _fail()
     return 0
 
@@ -576,7 +627,7 @@ def sys_get_opt(fd: int, opt: int) -> int:
     s: int = _s()
     mem.write_u32(s + _O_LEN, 4)
     mem.write_i32(s + _O_LEN + 8, 0)
-    if int(_l_getsockopt(i32(fd), i32(_ST[6]), i32(_ST[7]), s + _O_LEN + 8, s + _O_LEN)) != 0:
+    if int(_l_getsockopt(i32(fd), i32(_st_get(6)), i32(_st_get(7)), s + _O_LEN + 8, s + _O_LEN)) != 0:
         return _fail()
     return mem.read_i32(s + _O_LEN + 8)
 
@@ -651,8 +702,8 @@ def sys_shutdown(fd: int, how: int) -> int:
 
 def _poll_buf(n: int) -> int:
     """The pollfd array, grown to hold n entries (8 bytes each); 0 when memory ran out."""
-    if n > _ST[4]:
-        cap: int = _ST[4] * 2
+    if n > _st_get(4):
+        cap: int = _st_get(4) * 2
         if cap < 256:
             cap = 256
         while cap < n:
@@ -660,11 +711,11 @@ def _poll_buf(n: int) -> int:
         p: int = _l_calloc(cap, 8)
         if p == 0:
             return 0
-        if _ST[5] != 0:
-            _l_free(_ST[5])
-        _ST[5] = p
-        _ST[4] = cap
-    return _ST[5]
+        if _st_get(5) != 0:
+            _l_free(_st_get(5))
+        _st_set(5, p)
+        _st_set(4, cap)
+    return _st_get(5)
 
 def sys_poll(fds: list[int], ev: list[int], rev: list[int], n: int, timeout_ms: int) -> int:
     """Wait for readiness of fds[0..n) (any n). `ev` holds SYS_EV_READ / SYS_EV_WRITE
