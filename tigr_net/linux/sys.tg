@@ -225,7 +225,7 @@ def _tls_init() -> None:
     if _TLS[0] != 0:
         return
     _TLS[1] = _l_calloc(1, 8)
-    if _TLS[1] == 0 or _l_pthread_key_create(_TLS[1], 0) != 0:
+    if _TLS[1] == 0 or int(_l_pthread_key_create(_TLS[1], 0)) != 0:
         _TLS[1] = 0
         return
     _TLS[0] = 1
