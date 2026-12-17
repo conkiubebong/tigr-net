@@ -73,7 +73,7 @@
     },
     "v0.3.5": {
       "url": "https://raw.githubusercontent.com/conkiubebong/tigr_net/main/releases/tigr_net-v0.3.5.zip",
-      "sha256": "TBD",
+      "sha256": "806118edcb2510e488315c0b9e02ad361c79c80440e5605ac04d25d98a32428a",
       "date": "2026-12-17",
       "dependencies": {}
     }
@@ -87,3 +87,4 @@
     "linux-x64"
   ]
 }
+
