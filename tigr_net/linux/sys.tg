@@ -79,6 +79,7 @@ _O_RES: int = 384               # 8: addrinfo* result
 _O_STR: int = 512               # 256: host name / path / device as C string
 _O_MISC: int = 1024             # 512: ifreq, mreq, option values
 _O_POLL1: int = 1536            # 8: one pollfd
+_O_EPOLL1: int = 2048           # 16: one epoll_event (events + padding + u64 data)
 _O_DATA: int = 4096             # SYS_CHUNK bytes of payload
 _SCRATCH: int = 4096 + 65536
 
@@ -86,7 +87,7 @@ _SCRATCH: int = 4096 + 65536
 # returned sockaddr, [4] pollfd capacity, [5] pollfd array address, [6]/[7] level/name of the
 # last mapped option
 _TLS: list[int] = [0, 0]   # [0] ready, [1] pthread_key_t storage
-_STATE_BYTES: int = 64
+_STATE_BYTES: int = 128
 @extern("C", dll="libc.so.6", name="socket")
 def _l_socket(af: i32, kind: i32, proto: i32) -> i32:
     pass
@@ -149,6 +150,18 @@ def _l_shutdown(fd: i32, how: i32) -> i32:
 
 @extern("C", dll="libc.so.6", name="poll")
 def _l_poll(fds: int, n: int, timeout: i32) -> i32:
+    pass
+
+@extern("C", dll="libc.so.6", name="epoll_create1")
+def _l_epoll_create1(flags: i32) -> i32:
+    pass
+
+@extern("C", dll="libc.so.6", name="epoll_ctl")
+def _l_epoll_ctl(epfd: i32, op: i32, fd: i32, event: int) -> i32:
+    pass
+
+@extern("C", dll="libc.so.6", name="epoll_wait")
+def _l_epoll_wait(epfd: i32, events: int, maxevents: i32, timeout: i32) -> i32:
     pass
 
 @extern("C", dll="libc.so.6", name="clock_gettime")
@@ -753,6 +766,50 @@ def sys_poll(fds: list[int], ev: list[int], rev: list[int], n: int, timeout_ms: 
         rev[i] = o
         i += 1
     return r
+
+# Linux epoll readiness.  The event array lives in the per-thread scratch
+# state, so a wait returns only ready entries instead of scanning every fd.
+_EPOLL_CTL_ADD: int = 1
+_EPOLL_CTL_DEL: int = 2
+_EPOLL_CTL_MOD: int = 3
+_EPOLL_CLOEXEC: int = 524288
+
+def sys_epoll_create() -> int:
+    fd: int = int(_l_epoll_create1(i32(_EPOLL_CLOEXEC)))
+    return fd if fd >= 0 else _fail()
+
+def sys_epoll_ctl(epfd: int, op: int, fd: int, events: int, token: int) -> int:
+    s: int = _s()
+    b: int = s + _O_EPOLL1
+    mem.write_u32(b, events)
+    mem.write_u32(b + 4, 0)
+    mem.write_u64(b + 8, token)
+    r: int = int(_l_epoll_ctl(i32(epfd), i32(op), i32(fd), b))
+    return 0 if r == 0 else _fail()
+
+def sys_epoll_wait(epfd: int, maxevents: int, timeout_ms: int) -> int:
+    if maxevents < 1:
+        return 0
+    cap: int = _st_get(8)
+    if cap < maxevents:
+        cap = 256 if cap < 256 else cap * 2
+        while cap < maxevents:
+            cap = cap * 2
+        p: int = _l_calloc(cap, 16)
+        if p == 0:
+            return -NET_E_NOBUFS
+        if _st_get(9) != 0:
+            _l_free(_st_get(9))
+        _st_set(8, cap)
+        _st_set(9, p)
+    r: int = int(_l_epoll_wait(i32(epfd), _st_get(9), i32(maxevents), i32(timeout_ms)))
+    return r if r >= 0 else _fail()
+
+def sys_epoll_token(index: int) -> int:
+    return int(mem.read_u64(_st_get(9) + index * 16 + 8))
+
+def sys_epoll_events(index: int) -> int:
+    return int(mem.read_u32(_st_get(9) + index * 16))
 
 def _poll_one(fd: int, events: int, timeout_ms: int) -> int:
     s: int = _s()

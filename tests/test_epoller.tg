@@ -1,0 +1,31 @@
+from tigr_net import Epoller, READABLE, EV_READ, unix_pair
+
+def fail(message: str) -> None:
+    print("EPOLLER-FAIL " + message)
+    raise Exception(message)
+
+pair = unix_pair()
+if len(pair) != 2:
+    fail("socketpair")
+a = pair[0]
+b = pair[1]
+p: Epoller = Epoller(16)
+if p.err != 0:
+    fail("create " + str(p.err))
+if p.add(a.fd, 41, READABLE) != 0:
+    fail("add")
+b.write_text("ok")
+n: int = p.wait(1000)
+if n != 1 or p.token(0) != 41 or (p.events(0) & EV_READ) == 0:
+    fail("wait " + str(n))
+buf: list[u8] = []
+while len(buf) < 2:
+    buf.append(u8(0))
+if a.read(buf, 0, 2) != 2:
+    fail("read")
+if p.remove(a.fd) != 0:
+    fail("remove")
+p.close()
+a.close()
+b.close()
+print("EPOLLER-OK")

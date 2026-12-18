@@ -732,6 +732,24 @@ def sys_poll(fds: list[int], ev: list[int], rev: list[int], n: int, timeout_ms: 
         i += 1
     return r
 
+# Linux-only epoll surface.  The portable Epoller type falls back with a
+# deterministic unsupported error on Windows; callers should select Poller on
+# this platform.
+def sys_epoll_create() -> int:
+    return -NET_E_UNSUPPORTED
+
+def sys_epoll_ctl(epfd: int, op: int, fd: int, events: int, token: int) -> int:
+    return -NET_E_UNSUPPORTED
+
+def sys_epoll_wait(epfd: int, maxevents: int, timeout_ms: int) -> int:
+    return -NET_E_UNSUPPORTED
+
+def sys_epoll_token(index: int) -> int:
+    return 0
+
+def sys_epoll_events(index: int) -> int:
+    return 0
+
 def sys_wait(fd: int, events: int, timeout_ms: int) -> int:
     """Wait on one socket: result bits (SYS_EV_*), 0 on timeout, or -code."""
     s: int = _s()

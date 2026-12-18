@@ -14,7 +14,31 @@ tigr_net uses no threads for its sockets. Every socket is non-blocking; a "block
 
 It is level triggered (`poll` on Linux, `WSAPoll` on Windows). A socket with `EV_HUP` or `EV_ERROR` and read interest also reports `EV_READ`, so a reader sees the end of stream or the error from its read.
 
-There is no limit on the number of sockets, but finding a descriptor is linear. For tens of thousands, use several Pollers.
+There is no limit on the number of sockets. `Poller` uses the portable
+`poll`/`WSAPoll` path; on Linux its wait still inspects the registered array.
+For a large idle-fanout Linux service, use `Epoller` instead.
+
+## Linux Epoller
+
+`Epoller` has the same registration and ready-entry API but uses level-triggered
+`epoll`. The kernel returns only ready descriptors, so idle 100k--200k socket
+sets do not require an `O(N)` scan on every loop. It is Linux-only; its
+constructor reports `NET_E_UNSUPPORTED` on Windows. Call `close()` when the
+owner shuts down.
+
+```tigr
+from tigr_net import Epoller, READABLE
+
+p: Epoller = Epoller(1024)
+if p.err == 0:
+    p.add(fd, fd, READABLE)
+    ready: int = p.wait(1000)
+    i: int = 0
+    while i < ready:
+        print(p.token(i))
+        i += 1
+    p.close()
+```
 
 `wait_fd(fd, events, timeout_ms)` waits on a single socket and returns the `EV_*` bits.
 

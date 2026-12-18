@@ -9,7 +9,7 @@ Paths are from the repository root. User documentation: [docs/](docs/README.md).
 | IP address, CIDR prefix, socket address: parse, format, classify, compare, contains/overlaps, host:port split/join | `IpAddr`, `Prefix`, `SockAddr`, `parse_ip`, `parse_prefix`, `parse_sockaddr`, `split_host_port`, `join_host_port` | `tigr_net/addr.tg` |
 | Portable error codes | `NET_E_*`, `err_name`, `is_timeout` | `tigr_net/errors.tg` |
 | TCP client and server, UDP, deadlines, name lookup | `dial`, `listen`, `Conn`, `Listener`, `listen_packet`, `dial_udp`, `PacketConn`, `resolve` | `tigr_net/sock.tg` |
-| Readiness loop (any number of sockets) | `Poller`, `READABLE`, `WRITABLE`, `EV_*`, `wait_fd` | `tigr_net/sock.tg` |
+| Readiness loop (any number of sockets) | `Poller`, `Epoller` (Linux), `READABLE`, `WRITABLE`, `EV_*`, `wait_fd` | `tigr_net/sock.tg` |
 | Socket options, before-bind options, bind to device | `SockOpts`, `OPT_*`, `set_option`, `get_option`, `bind_to_device`, `set_ttl`, `dial_opts`, `listen_opts`, `listen_packet_opts` | `tigr_net/sock.tg` |
 | Multicast | `PacketConn.join_group`, `leave_group`, `set_multicast_*`, `join_multicast`, `leave_multicast` | `tigr_net/sock.tg` |
 | Raw IP sockets, unprivileged ICMP socket | `listen_ip`, `listen_ip_opts`, `listen_icmp_dgram`, `ip_protocol` | `tigr_net/sock.tg` |
