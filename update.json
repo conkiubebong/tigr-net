@@ -15,7 +15,7 @@
     "multicast",
     "listener"
   ],
-  "latest": "v0.3.8",
+  "latest": "v0.3.9",
   "versions": {
     "v0.1.0": {
       "url": "https://github.com/conkiubebong/tigr-net/releases/download/v0.1.0/tigr-net-v0.1.0.zip",
@@ -92,6 +92,12 @@
     "v0.3.8": {
       "url": "https://raw.githubusercontent.com/conkiubebong/tigr_net/main/releases/tigr_net-v0.3.8.zip",
       "sha256": "d9db549234e0c4937094b634696f40b23ae0a2adac0d11fc05a88ed79417df74",
+      "date": "2026-12-18",
+      "dependencies": {}
+    },
+    "v0.3.9": {
+      "url": "https://raw.githubusercontent.com/conkiubebong/tigr_net/main/releases/tigr_net-v0.3.9.zip",
+      "sha256": "65ab5b9291891d8893775eb6c78925c479db6b56961df253872a272e6a7bacfd",
       "date": "2026-12-18",
       "dependencies": {}
     }
