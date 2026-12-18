@@ -1487,6 +1487,14 @@ class Poller:
     def events(self, i: int) -> int:
         return self.re[i]
 
+    def close(self) -> None:
+        self.fds.clear()
+        self.toks.clear()
+        self.want.clear()
+        self.index.clear()
+        self.rt.clear()
+        self.re.clear()
+
 
 class Epoller:
     """Linux epoll-backed readiness for high-fanout idle sockets.
@@ -1502,19 +1510,23 @@ class Epoller:
     rt: list[int]
     re: list[int]
     err: int
+    fallback: Poller
 
     def __init__(self, max_events: int = 256):
         self.max_events = 256 if max_events < 1 else max_events
         self.epfd = sys_epoll_create()
-        self.err = 0 if self.epfd >= 0 else self.epfd
+        self.err = 0
+        self.fallback = Poller()
         self.index = {}
         self.rt = []
         self.re = []
 
     def count(self) -> int:
-        return len(self.index)
+        return self.fallback.count() if self.epfd < 0 else len(self.index)
 
     def add(self, fd: int, token: int, interest: int) -> int:
+        if self.epfd < 0:
+            return self.fallback.add(fd, token, interest)
         if self.err < 0 or fd < 0 or fd in self.index:
             return -NET_E_INVAL if self.err == 0 else self.err
         events: int = 0
@@ -1528,6 +1540,8 @@ class Epoller:
         return result
 
     def modify(self, fd: int, interest: int) -> int:
+        if self.epfd < 0:
+            return self.fallback.modify(fd, interest)
         if fd not in self.index:
             return -NET_E_INVAL
         events: int = 0
@@ -1538,6 +1552,8 @@ class Epoller:
         return sys_epoll_ctl(self.epfd, 3, fd, events, self.index[fd])
 
     def remove(self, fd: int) -> int:
+        if self.epfd < 0:
+            return self.fallback.remove(fd)
         if fd not in self.index:
             return -NET_E_INVAL
         result: int = sys_epoll_ctl(self.epfd, 2, fd, 0, self.index[fd])
@@ -1546,6 +1562,8 @@ class Epoller:
         return result
 
     def wait(self, timeout_ms: int) -> int:
+        if self.epfd < 0:
+            return self.fallback.wait(timeout_ms)
         self.rt.clear()
         self.re.clear()
         n: int = sys_epoll_wait(self.epfd, self.max_events, timeout_ms)
@@ -1569,15 +1587,17 @@ class Epoller:
         return n
 
     def token(self, i: int) -> int:
-        return self.rt[i]
+        return self.fallback.token(i) if self.epfd < 0 else self.rt[i]
 
     def events(self, i: int) -> int:
-        return self.re[i]
+        return self.fallback.events(i) if self.epfd < 0 else self.re[i]
 
     def close(self) -> None:
         if self.epfd >= 0:
             sys_close(self.epfd)
             self.epfd = -1
+        else:
+            self.fallback.close()
         self.index.clear()
         self.rt.clear()
         self.re.clear()
