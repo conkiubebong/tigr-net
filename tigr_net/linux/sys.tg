@@ -79,7 +79,7 @@ _O_RES: int = 384               # 8: addrinfo* result
 _O_STR: int = 512               # 256: host name / path / device as C string
 _O_MISC: int = 1024             # 512: ifreq, mreq, option values
 _O_POLL1: int = 1536            # 8: one pollfd
-_O_EPOLL1: int = 2048           # 16: one epoll_event (events + padding + u64 data)
+_O_EPOLL1: int = 2048           # 12: packed Linux epoll_event (u32 events + u64 data)
 _O_DATA: int = 4096             # SYS_CHUNK bytes of payload
 _SCRATCH: int = 4096 + 65536
 
@@ -782,8 +782,7 @@ def sys_epoll_ctl(epfd: int, op: int, fd: int, events: int, token: int) -> int:
     s: int = _s()
     b: int = s + _O_EPOLL1
     mem.write_u32(b, events)
-    mem.write_u32(b + 4, 0)
-    mem.write_u64(b + 8, token)
+    mem.write_u64(b + 4, token)
     r: int = int(_l_epoll_ctl(i32(epfd), i32(op), i32(fd), b))
     return 0 if r == 0 else _fail()
 
@@ -795,7 +794,7 @@ def sys_epoll_wait(epfd: int, maxevents: int, timeout_ms: int) -> int:
         cap = 256 if cap < 256 else cap * 2
         while cap < maxevents:
             cap = cap * 2
-        p: int = _l_calloc(cap, 16)
+        p: int = _l_calloc(cap, 12)
         if p == 0:
             return -NET_E_NOBUFS
         if _st_get(9) != 0:
@@ -806,7 +805,7 @@ def sys_epoll_wait(epfd: int, maxevents: int, timeout_ms: int) -> int:
     return r if r >= 0 else _fail()
 
 def sys_epoll_token(index: int) -> int:
-    return int(mem.read_u64(_st_get(9) + index * 16 + 8))
+    return int(mem.read_u64(_st_get(9) + index * 12 + 4))
 
 def sys_epoll_events(index: int) -> int:
     return int(mem.read_u32(_st_get(9) + index * 16))
