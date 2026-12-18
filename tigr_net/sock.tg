@@ -306,12 +306,13 @@ def set_multicast_interface(fd: int, ifindex: int) -> int:
 
 class SockOpts:
     """Options applied to a socket before bind / connect (Go `net.ListenConfig.Control`,
-    `socket2`). Every field starts unset: -1 for numbers, "" for the device. Pass it to
+    `socket2`). Every field starts unset: -1 for numbers and "" for strings. Pass it to
     dial_opts, listen_opts, listen_packet_opts, listen_ip_opts."""
     reuseaddr: int
     reuseport: int
     v6only: int
     device: str
+    source_ip: str
     mark: int
     rcvbuf: int
     sndbuf: int
@@ -324,6 +325,7 @@ class SockOpts:
         self.reuseport = -1
         self.v6only = -1
         self.device = ""
+        self.source_ip = ""
         self.mark = -1
         self.rcvbuf = -1
         self.sndbuf = -1
@@ -946,6 +948,15 @@ def _fam_code(ip: IpAddr) -> int:
         return 6
     return 4
 
+def _bind_tcp_source(fd: int, family: int, source: str) -> int:
+    ip = parse_ip(source)
+    if not ip.is_valid() or ip.fam != family or ip.is_unspecified() or ip.is_multicast():
+        return -NET_E_BADADDR
+    local = SockAddr(ip, 0)
+    address = sa_encode(local)
+    return sys_bind(fd, address, False)
+
+
 def dial_sockaddr_opts(to: SockAddr, timeout_ms: int, o: SockOpts) -> Conn:
     """Connect to a socket address within timeout_ms (< 0: no limit), applying `o` first."""
     sa: list[u8] = sa_encode(to)
@@ -955,6 +966,8 @@ def dial_sockaddr_opts(to: SockAddr, timeout_ms: int, o: SockOpts) -> Conn:
     if fd < 0:
         return Conn(-1, fd)
     ao: int = _apply_opts(fd, o)
+    if ao == 0 and o.source_ip != "":
+        ao = _bind_tcp_source(fd, to.ip.fam, o.source_ip)
     if ao < 0:
         sys_close(fd)
         return Conn(-1, ao)
@@ -982,6 +995,8 @@ def dial_begin(to: SockAddr, o: SockOpts) -> Conn:
     if fd < 0:
         return Conn(-1, fd)
     ao: int = _apply_opts(fd, o)
+    if ao == 0 and o.source_ip != "":
+        ao = _bind_tcp_source(fd, to.ip.fam, o.source_ip)
     if ao < 0:
         sys_close(fd)
         return Conn(-1, ao)

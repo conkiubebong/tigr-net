@@ -6,7 +6,7 @@ from testkit import check, check_eq, check_str, finish
 from tigr_net import Conn, Listener, PacketConn, Poller, SockAddr, SockOpts, Iface, Resolved, ResolveJob, IpAddr, listen, dial, listen_packet, dial_udp, resolve, now_ms, err_name, platform, now_us, sleep_ms, parse_ip, parse_prefix
 from tigr_net import NET_E_BADADDR, NET_E_ACCESS, NET_E_TIMEOUT, NET_E_WOULDBLOCK, NET_E_REFUSED, NET_E_NOENT, NET_E_ADDRINUSE, NET_E_UNSUPPORTED, NET_E_INVAL, READABLE, WRITABLE, EV_READ, EV_WRITE
 from tigr_net import OPT_KEEPALIVE, OPT_NODELAY, OPT_RCVBUF, OPT_SNDBUF, OPT_TTL, OPT_TOS, OPT_KEEPIDLE, OPT_KEEPCNT, OPT_REUSEPORT, OPT_V6ONLY
-from tigr_net import dial_begin, dial_ips, dial_opts, listen_opts, listen_packet_opts, dial_unix, listen_unix, listen_unixgram, listen_ip, listen_icmp_dgram, ip_protocol, dial_unixgram, unix_pair, interfaces, interface_by_name, interface_by_index, interface_addrs, hosts_set, hosts_get, resolve_start, set_option, get_option, bind_to_device, IFACE_UP, IFACE_LOOPBACK
+from tigr_net import dial_begin, dial_ips, dial_opts, dial_sockaddr_opts, listen_opts, listen_packet_opts, dial_unix, listen_unix, listen_unixgram, listen_ip, listen_icmp_dgram, ip_protocol, dial_unixgram, unix_pair, interfaces, interface_by_name, interface_by_index, interface_addrs, hosts_set, hosts_get, resolve_start, set_option, get_option, bind_to_device, IFACE_UP, IFACE_LOOPBACK
 from tigr_net._buf import zeros
 
 IS_LINUX: bool = platform() == "linux"
@@ -320,5 +320,72 @@ check(jx.result().err < 0, "unknown name fails: " + err_name(jx.result().err))
 jc: ResolveJob = resolve_start("another-unknown.invalid")
 jc.cancel()
 check_eq(jc.poll(), 1, "a cancelled job is finished")
+
+# -------------------------------------------------------- TCP source address ---
+bind_listener: Listener = listen("127.0.0.1:0", 8)
+bind_listener.set_deadline(2000)
+local_port = bind_listener.addr().port
+bind_ip = parse_ip("127.0.0.1")
+bind_target = SockAddr(bind_ip, local_port)
+bind_options = SockOpts()
+# A secondary 127/8 address is routable on the Linux loopback interface.
+# Windows requires a source address assigned to a local adapter.
+bind_source = "127.0.0.2" if IS_LINUX else "127.0.0.1"
+bind_options.source_ip = bind_source
+bound = dial_sockaddr_opts(bind_target, 2000, bind_options)
+check_eq(bound.err, 0, "bound blocking TCP dial")
+if bound.err == 0:
+    inbound = bind_listener.accept()
+    remote = inbound.remote_addr()
+    check_str(remote.ip.text(), bind_source, "the server observes the selected source")
+    inbound.close()
+    bound.close()
+
+bound_async = dial_begin(bind_target, bind_options)
+check_eq(bound_async.err, 0, "bound non-blocking TCP dial")
+if bound_async.err == 0:
+    pending = bound_async.finish_connect()
+    until = now_ms() + 2000
+    while pending == 1 and now_ms() < until:
+        sleep_ms(2)
+        pending = bound_async.finish_connect()
+    check_eq(pending, 0, "bound TCP dial completes")
+    if pending == 0:
+        inbound_async = bind_listener.accept()
+        remote = inbound_async.remote_addr()
+        check_str(remote.ip.text(), bind_source, "asynchronous dial uses the selected source")
+        inbound_async.close()
+    bound_async.close()
+
+bind_options.source_ip = "192.0.2.54"
+unassigned = dial_sockaddr_opts(bind_target, 2000, bind_options)
+check(unassigned.err < 0 and unassigned.closed, "unassigned source never falls back to the default")
+not_seen = bind_listener.try_accept()
+check_eq(not_seen.err, -NET_E_WOULDBLOCK, "unassigned source never reaches the listener")
+bind_options.source_ip = "::1"
+wrong_family = dial_begin(bind_target, bind_options)
+check_eq(wrong_family.err, -NET_E_BADADDR, "source and destination families must agree")
+bind_options.source_ip = "0.0.0.0"
+wildcard = dial_begin(bind_target, bind_options)
+check_eq(wildcard.err, -NET_E_BADADDR, "an explicit source cannot be a wildcard")
+bind_options.source_ip = "not-an-address"
+invalid_source = dial_begin(bind_target, bind_options)
+check_eq(invalid_source.err, -NET_E_BADADDR, "invalid source text is rejected")
+bind_listener.close()
+
+bind_listener_v6 = listen("[::1]:0", 4)
+if bind_listener_v6.err == 0:
+    bind_listener_v6.set_deadline(2000)
+    bind_options.source_ip = "::1"
+    bind_target_v6 = bind_listener_v6.addr()
+    bound_v6 = dial_sockaddr_opts(bind_target_v6, 2000, bind_options)
+    check_eq(bound_v6.err, 0, "IPv6 source bind")
+    if bound_v6.err == 0:
+        inbound_v6 = bind_listener_v6.accept()
+        remote_v6 = inbound_v6.remote_addr()
+        check_str(remote_v6.ip.text(), "::1", "the server observes the IPv6 source")
+        inbound_v6.close()
+        bound_v6.close()
+    bind_listener_v6.close()
 
 finish("test_features")

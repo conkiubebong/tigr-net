@@ -47,6 +47,16 @@ def main() -> None:
 main()
 ```
 
+## TCP source IP
+
+For `dial_opts`, `dial_sockaddr_opts`, `dial_begin` and `dial_ips`,
+`SockOpts.source_ip` accepts a local IPv4 or IPv6 literal. The socket binds to
+that address and an ephemeral port before connecting. The empty string leaves
+source selection to the OS. A configured address of the wrong family, a
+wildcard, or an address the OS refuses to bind causes that dial to fail.
+Resolvers may still try other destinations of the same family. Listener and
+packet socket options continue to use their explicit bind address.
+
 ## Bind to a device (Linux)
 
 `bind_device(name)` on a socket object, `bind_to_device(fd, name)` or `SockOpts.device` use `SO_BINDTODEVICE`. `""` removes the restriction. Errors: `-NODEV` for an unknown interface, `-ACCESS` without privilege, `-UNSUPPORTED` on Windows.
