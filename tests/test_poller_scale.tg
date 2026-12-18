@@ -1,0 +1,33 @@
+# Poller registration/index benchmark. Uses synthetic descriptor numbers so this
+# measures the fd index itself without requiring 200k kernel sockets.
+from tigr_net import Poller, READABLE, WRITABLE, now_ms
+from testkit import check, finish
+
+total: int = 200000
+p: Poller = Poller()
+t0: int = now_ms()
+i: int = 0
+while i < total:
+    rc: int = p.add(10000 + i, i, READABLE)
+    if rc != 0:
+        check(False, "add " + str(i))
+    i += 1
+add_ms: int = now_ms() - t0
+
+if p.count() != total:
+    check(False, "count")
+
+# Exercise lookup and swap-remove, including the moved last element.
+if p.modify(10000, WRITABLE) != 0 or p.modify(10000 + total // 2, WRITABLE) != 0:
+    check(False, "modify")
+if p.remove(10000 + 12345) != 0 or p.remove(10000) != 0:
+    check(False, "remove")
+if p.modify(10000 + total - 1, READABLE) != 0:
+    check(False, "moved-entry lookup")
+if p.add(10000, 999999, READABLE) != 0:
+    check(False, "re-add")
+if p.count() != total - 1:
+    check(False, "final count")
+
+print("POLLER-SCALE-OK registrations " + str(total) + " addMs " + str(add_ms))
+finish("poller-scale")

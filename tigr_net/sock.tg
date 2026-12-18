@@ -1398,6 +1398,9 @@ class Poller:
     rev: list[int]
     rt: list[int]
     re: list[int]
+    # Keep descriptor lookup independent of the number of registered sockets.
+    # The arrays remain dense for sys_poll; remove() updates the moved entry.
+    index: dict[int, int]
 
     def __init__(self) -> None:
         self.fds = []
@@ -1406,25 +1409,23 @@ class Poller:
         self.rev = []
         self.rt = []
         self.re = []
+        self.index = {}
 
     def count(self) -> int:
         return len(self.fds)
 
     def _index(self, fd: int) -> int:
-        i: int = 0
-        while i < len(self.fds):
-            if self.fds[i] == fd:
-                return i
-            i += 1
+        if fd in self.index:
+            return self.index[fd]
         return -1
 
     def add(self, fd: int, token: int, interest: int) -> int:
         """Register fd with a token and interest (READABLE, WRITABLE or both): 0, or
         -NET_E_INVAL when it is registered already. There is no limit on the number of sockets
-        (the old 255 limit of tigr_net 0.1 is gone); the lookup of a descriptor is linear, so
-        for tens of thousands of sockets keep one Poller per few thousand."""
+        (the old 255 limit of tigr_net 0.1 is gone)."""
         if fd < 0 or self._index(fd) >= 0:
             return -NET_E_INVAL
+        self.index[fd] = len(self.fds)
         self.fds.append(fd)
         self.toks.append(token)
         self.want.append(interest)
@@ -1445,6 +1446,9 @@ class Poller:
         self.fds[i] = self.fds[last]
         self.toks[i] = self.toks[last]
         self.want[i] = self.want[last]
+        if i != last:
+            self.index[self.fds[i]] = i
+        del self.index[fd]
         self.fds.pop()
         self.toks.pop()
         self.want.pop()
