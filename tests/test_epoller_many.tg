@@ -1,0 +1,38 @@
+from tigr_net import Epoller, READABLE, EV_READ, Conn, unix_pair
+
+def fail(message: str) -> None:
+    print("EPOLLER-MANY-FAIL " + message)
+    raise Exception(message)
+
+p: Epoller = Epoller(4096)
+holders: list[Conn] = []
+total: int = 512
+i: int = 0
+while i < total:
+    pair = unix_pair()
+    if len(pair) != 2:
+        fail("socketpair " + str(i))
+    if p.add(pair[0].fd, 1000 + i, READABLE) != 0:
+        fail("add " + str(i))
+    pair[1].write_text("x")
+    holders.append(pair[0])
+    holders.append(pair[1])
+    i += 1
+n: int = p.wait(1000)
+if n != total:
+    fail("wait " + str(n))
+seen: dict[int, bool] = {}
+i = 0
+while i < n:
+    if (p.events(i) & EV_READ) == 0 or p.token(i) < 1000 or p.token(i) >= 1000 + total:
+        fail("event " + str(i) + " token=" + str(p.token(i)) + " events=" + str(p.events(i)))
+    seen[p.token(i)] = True
+    i += 1
+if len(seen) != total:
+    fail("unique " + str(len(seen)))
+p.close()
+i = 0
+while i < len(holders):
+    holders[i].close()
+    i += 1
+print("EPOLLER-MANY-OK " + str(n))

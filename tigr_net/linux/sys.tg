@@ -808,7 +808,7 @@ def sys_epoll_token(index: int) -> int:
     return int(mem.read_u64(_st_get(9) + index * 12 + 4))
 
 def sys_epoll_events(index: int) -> int:
-    return int(mem.read_u32(_st_get(9) + index * 16))
+    return int(mem.read_u32(_st_get(9) + index * 12))
 
 def _poll_one(fd: int, events: int, timeout_ms: int) -> int:
     s: int = _s()
